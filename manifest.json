@@ -4,8 +4,8 @@
   "description": "Inventario de insumos - Laboratorio Hospital San Rafael de Zarzal",
   "start_url": "./index.html",
   "display": "standalone",
-  "background_color": "#131B24",
-  "theme_color": "#131B24",
+  "background_color": "#102D4C",
+  "theme_color": "#102D4C",
   "orientation": "any",
   "icons": [
     {
