@@ -635,7 +635,7 @@ Nueva versión disponible. Guarda tus cambios antes de recargar.
 
 <script type="module">
 import { initializeApp } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js';
-import { getFirestore, enableIndexedDbPersistence, collection, doc, onSnapshot, addDoc, updateDoc, runTransaction, deleteDoc,
+import { getFirestore, enableIndexedDbPersistence, collection, doc, onSnapshot, addDoc, updateDoc, deleteDoc,
   serverTimestamp, query, orderBy, limit, getDoc, getDocs, setDoc, writeBatch, where }
   from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js';
 
@@ -783,29 +783,21 @@ setInterval(()=>{
 const $  = id => document.getElementById(id);
 const txt = s => String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
 const norm = s => String(s||'').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'');
-// Releer en cada reintento. Una cantidad calculada con datos antiguos nunca se reaplica.
 let formBase=null;
-const conflict='Otro equipo cambió este registro. Vuelve a abrirlo y verifica el saldo antes de repetir la operación.';
-function ensure(ok,message=conflict){if(!ok)throw new Error(message)}
-async function atomic(work){
- try{return await runTransaction(db,work)}
- catch(e){
-   alert(e.message===conflict||e.message?.startsWith('Stock insuficiente')?e.message:'No se pudo confirmar el cambio. Comprueba la conexión y revisa el historial antes de reintentar.');
-   throw e;
- }
+function ensure(ok,message='Revisa los datos de la operación.'){
+ if(!ok){alert(message);throw new Error(message)}
 }
-const equalFields=(a,b,keys)=>a&&b&&keys.every(k=>JSON.stringify(a[k]??null)===JSON.stringify(b[k]??null));
+async function saveBatch(work){
+ const batch=writeBatch(db);
+ await work(batch);
+ await batch.commit();
+}
 async function changeItem(ref,patch,extra){
- const local=items.find(i=>i.id===ref.id);
- const expected=formBase?.id===ref.id&&$('modal-area').firstElementChild?formBase:local;
- const keys=Object.keys(patch);
- if(!keys.includes('_pedidoPendiente'))keys.push('almacen','lab','paila','lotes','usoItems','pailaUsoItems','manejaVencimiento','unit','name');
- return atomic(async tx=>{
-   const snap=await tx.get(ref);
-   ensure(snap.exists()&&equalFields(local,snap.data(),keys)&&equalFields(expected,snap.data(),keys));
-   for(const k of ['almacen','lab','paila'])if(k in patch)ensure(Number.isSafeInteger(patch[k])&&patch[k]>=0,'Stock insuficiente o cantidad inválida');
-   if(extra)await extra(tx,snap.data());
-   tx.update(ref,patch);
+ for(const k of ['almacen','lab','paila'])if(k in patch)ensure(Number.isSafeInteger(patch[k])&&patch[k]>=0,'Stock insuficiente o cantidad inválida');
+ if(!extra)return updateDoc(ref,patch);
+ await saveBatch(async batch=>{
+   await extra(batch);
+   batch.update(ref,patch);
  });
 }
 function logTx(tx,type,text,detail,mov){
@@ -815,17 +807,16 @@ function logTx(tx,type,text,detail,mov){
 }
 async function finishTransit(ec,accepted){
  const ref=doc(db,'enCamino',ec.id),itemRef=doc(db,'items',ec.itemId);
- await atomic(async tx=>{
-   const pending=await tx.get(ref),snap=await tx.get(itemRef);
-   ensure(pending.exists()&&equalFields(ec,pending.data(),['itemId','qty']));
+ await saveBatch(async tx=>{
    const key=accepted?'paila':'lab';
-   if(snap.exists()){
-     const i=snap.data(),before=i[key]||0,after=before+ec.qty;
+   const i=items.find(item=>item.id===ec.itemId);
+   if(i){
+     const before=i[key]||0,after=before+ec.qty;
      const patch={[key]:after};
      if(ec.lote)patch.lotes=addLoteQty(i.lotes,key,ec.lote,ec.vencimiento,ec.qty);
      tx.update(itemRef,patch);
      logTx(tx,'transfer',ec.name+(accepted?': confirmada recepción en Microbiología':': devuelto al laboratorio (no recibido en Micro)'),ec.qty+' '+ec.unit,mkMov(ec.name,{[key]:before},{[key]:after}));
-   }else ensure(false);
+   }
    tx.delete(ref);
  });
 }
@@ -872,7 +863,6 @@ const guide=[
  ['¿Cómo reviso vencimientos?','Pulsa la campana. Selecciona un plazo y abre el insumo para ver lotes, fechas y ubicaciones. El contador incluye vencidos y próximos 30 días. Verifica las fechas faltantes en el envase.'],
  ['¿Cómo preparo y recibo pedidos?','Añade insumos con el carrito. En Pedidos revisa la sugerencia y escribe la cantidad deseada. Quita lo que no necesites antes de confirmar. Al auditar indica cuánto llegó. Si ya ingresó al inventario, evita sumarlo otra vez.'],
  ['¿Cómo exporto el mes?','En Movimientos elige Por mes, selecciona el mes y pulsa Exportar CSV. El archivo contiene todos los movimientos del período, incluso si hay filtros o más páginas. Ábrelo en Excel usando UTF-8 y punto y coma.'],
- ['¿Qué pasa si otra persona cambia el stock?','Si aparece un aviso de conflicto, vuelve a abrir la ficha, revisa las cantidades y consulta Movimientos antes de repetir la operación. Los cambios de stock requieren conexión.']
 ];
 function showPanel(title,body){
  const dlg=$('panel16');
@@ -2633,7 +2623,8 @@ window.doEditVenc=async(id)=>{
   }else if(row?.id){
     patch={lotes:original.lotes.map(l=>l.id===row.id?{...l,vencimiento:fecha,lote}:l)};
   }
-  await changeItem(doc(db,'items',id),patch,tx=>logTx(tx,'edit','Vencimiento actualizado: '+it.name,'Vence: '+fecha+' · Lote '+lote));
+  await changeItem(doc(db,'items',id),patch);
+  await addLog('edit','Vencimiento actualizado: '+it.name,'Vence: '+fecha+' · Lote '+lote);
   window.openM('itemDetail',id);
 };
 window.closeM=()=>{ formBase=null; $('modal-area').innerHTML=''; };
@@ -2715,7 +2706,6 @@ async function ejecutarUso(itemId,ubic,lote,modo){
   const usoKey=ubic==='paila'?'pailaUsoItems':'usoItems';
   const stock=item?(item[stockKey]||0):0;
   if(!item||stock<=0){ closeM(); alert(ubic==='paila'?'Sin stock en Paila':'Sin stock en laboratorio'); return; }
-  if(modo?.reemplazar&&!(item[usoKey]||[]).some(u=>u.id===modo.reemplazar))return alert(conflict);
   const nuevo={id:genId(),name:item.name,since:ts()};
   if(lote){ nuevo.lote=lote.lote||''; nuevo.vencimiento=lote.vencimiento||''; }
   else if(item.manejaVencimiento&&!item.lotes?.length&&item.vencimiento){nuevo.vencimiento=item.vencimiento;nuevo.lote=item.lote||'';}
@@ -2728,7 +2718,8 @@ async function ejecutarUso(itemId,ubic,lote,modo){
   if(lote&&!item.lotes?.some(l=>l.id===lote.id&&l.qty>0))return alert('El lote ya no está disponible. Revisa las existencias.');
   if(lote) upd.lotes=subLoteQty(item.lotes,lote.id,1);
   const tag=ubic==='paila'?' (Micro)':'';
-  await changeItem(doc(db,'items',itemId),upd,tx=>logTx(tx,'uso',`En uso${tag}: ${item.name}`,nota+(lote?` · Lote ${lote.lote}`:''),mkMov(item.name,{[stockKey]:stock},{[stockKey]:stock-1})));
+  await changeItem(doc(db,'items',itemId),upd);
+  await addLog('uso',`En uso${tag}: ${item.name}`,nota+(lote?` · Lote ${lote.lote}`:''),mkMov(item.name,{[stockKey]:stock},{[stockKey]:stock-1}));
   closeM();
 }
 
@@ -2742,7 +2733,8 @@ window.doPonerEnUso=(id)=>{ const item=items.find(i=>i.id===id); if(item) doPone
 window.retirarUso=async(itemId,usoId)=>{
   const item=items.find(i=>i.id===itemId); if(!item) return;
   const u=item.usoItems?.find(x=>x.id===usoId); if(!u) return;
-  await changeItem(doc(db,'items',itemId),{usoItems:item.usoItems.filter(x=>x.id!==usoId)},tx=>logTx(tx,'retiro',`Retirado de uso: ${item.name}`,`Desde ${u.since}`,mkMov(item.name,{lab:item.lab},{lab:item.lab})));
+  await changeItem(doc(db,'items',itemId),{usoItems:item.usoItems.filter(x=>x.id!==usoId)});
+  await addLog('retiro',`Retirado de uso: ${item.name}`,`Desde ${u.since}`,mkMov(item.name,{lab:item.lab},{lab:item.lab}));
 };
 window.doReemplazarUso=(itemId,usoId)=>{
   const item=items.find(i=>i.id===itemId); if(!item||item.lab<=0){closeM();alert('Sin stock');return;}
@@ -2766,7 +2758,8 @@ window._ponerEnUsoPailaById=(itemId)=>{
 window.retirarUsoPaila=async(itemId,usoId)=>{
   const item=items.find(i=>i.id===itemId); if(!item) return;
   const u=item.pailaUsoItems?.find(x=>x.id===usoId); if(!u) return;
-  await changeItem(doc(db,'items',itemId),{pailaUsoItems:item.pailaUsoItems.filter(x=>x.id!==usoId)},tx=>logTx(tx,'retiro',`Retirado de uso (Micro): ${item.name}`,`Desde ${u.since}`,mkMov(item.name,{paila:item.paila||0},{paila:item.paila||0})));
+  await changeItem(doc(db,'items',itemId),{pailaUsoItems:item.pailaUsoItems.filter(x=>x.id!==usoId)});
+  await addLog('retiro',`Retirado de uso (Micro): ${item.name}`,`Desde ${u.since}`,mkMov(item.name,{paila:item.paila||0},{paila:item.paila||0}));
 };
 window.doReemplazarUsoPaila=(itemId,usoId)=>{
   const item=items.find(i=>i.id===itemId); if(!item||(item.paila||0)<=0){closeM();alert('Sin stock en Paila');return;}
@@ -2807,9 +2800,7 @@ window.doHacerPedido=async()=>{
   if(!lista.length||!ST.adminUnlocked)return;
   if(pedidoItems.some(i=>!Number.isSafeInteger(i.qty)||i.qty<=0))return alert('Revisa las cantidades antes de confirmar.');
   const refs=lista.map(i=>doc(db,'items',i.id));
-  await atomic(async tx=>{
-    const docs=await Promise.all(refs.map(r=>tx.get(r)));
-    docs.forEach((d,k)=>ensure(d.exists()&&d.data()._pedidoPendiente&&equalFields(d.data(),lista[k],['unit','name'])));
+  await saveBatch(async tx=>{
     tx.set(doc(collection(db,'pedidos')),{fecha:tsDate(),items:pedidoItems,createdAt:serverTimestamp(),estado:'pendiente'});
     logTx(tx,'pedido','Pedido realizado',pedidoItems.length+' ítems · '+tsDate());
     refs.forEach(r=>tx.update(r,{_pedidoPendiente:false}));
@@ -2833,11 +2824,7 @@ window.auditarItem=async(pedidoId,idx,llego,qtyRecibida)=>{
     its[idx]={...original,auditado:true,llegó:llego,qty:llego?qtyReal:qtyPedida,auditadoEn:ts()};
   }
   const ref=doc(db,'pedidos',pedidoId);
-  await atomic(async tx=>{
-    const d=await tx.get(ref);
-    ensure(d.exists()&&original&&!original.auditado&&equalFields(p,d.data(),['items']));
-    tx.update(ref,{items:its});
-  });
+  await updateDoc(ref,{items:its});
   if(llego) window.openM('agregarStockPedido',pedidoId,idx,qtyReal);
   else window.openM('auditPedido',pedidoId);
 };
@@ -2849,17 +2836,13 @@ window.agregarStockPedido=async(pedidoId,idx,destino,qtyReal)=>{
   const lot=$('orderLot')?.value.trim(),expiry=$('orderDate')?.value;
   if(destino!=='no'&&itm?.manejaVencimiento&&(!lot||!expiry))return alert('Completa lote y vencimiento para registrar la entrada.');
   const ref=doc(db,'pedidos',pedidoId);
-  await atomic(async tx=>{
-    const order=await tx.get(ref),lines=order.data()?.items||[],line=lines[idx];
-    ensure(line?.llegó===true&&!line.stockDestino&&line.itemId===pi.itemId&&line.qty===qty);
+  await saveBatch(async tx=>{
+    const lines=[...p.items],line=pi;
     if(destino!=='no'){
-      const target=doc(db,'items',line.itemId),d=await tx.get(target);
-      ensure(d.exists()&&['lab','almacen'].includes(destino));
-      const change={[destino]:(d.data()[destino]||0)+qty};
-      if(d.data().manejaVencimiento){
-        ensure(lot&&expiry);
-        change.lotes=addLoteQty(d.data().lotes,destino,lot,expiry,qty);
-      }
+      ensure(itm&&['lab','almacen'].includes(destino));
+      const target=doc(db,'items',line.itemId);
+      const change={[destino]:(itm[destino]||0)+qty};
+      if(itm.manejaVencimiento)change.lotes=addLoteQty(itm.lotes,destino,lot,expiry,qty);
       tx.update(target,change);
       logTx(tx,'ingreso','Ingreso desde pedido: '+line.name,qty+' '+line.unit+' → '+(destino==='almacen'?'almacén':'laboratorio'));
     }
@@ -2907,7 +2890,8 @@ window.doEdit=async(id,prevA,prevL,prevP=0)=>{
   const manejaVencEdit=$('m-venc')?.checked===true;
   const nivelDataEdit=leerNivelForm(); if(!nivelDataEdit) return;
   const newA=parseInt($('m-almacen').value)||0, newL=parseInt($('m-lab').value)||0, newP=parseInt($('m-paila').value)||0;
-  await changeItem(doc(db,'items',id),{name,cat:$('m-cat').value,unit:$('m-unit').value,almacen:newA,lab:newL,paila:newP,min:$('m-min').valueAsNumber,sinonimos:$('m-sin')?.value.trim()||'',areas:areasSelEdit,manejaVencimiento:manejaVencEdit,...nivelDataEdit},tx=>logTx(tx,'edit',`Editado: ${name}`,`Almacén: ${prevA}→${newA}, Laboratorio: ${prevL}→${newL}`,mkMov(name,{almacen:prevA,lab:prevL,paila:prevP},{almacen:newA,lab:newL,paila:newP})));
+  await changeItem(doc(db,'items',id),{name,cat:$('m-cat').value,unit:$('m-unit').value,almacen:newA,lab:newL,paila:newP,min:$('m-min').valueAsNumber,sinonimos:$('m-sin')?.value.trim()||'',areas:areasSelEdit,manejaVencimiento:manejaVencEdit,...nivelDataEdit});
+  await addLog('edit',`Editado: ${name}`,`Almacén: ${prevA}→${newA}, Laboratorio: ${prevL}→${newL}`,mkMov(name,{almacen:prevA,lab:prevL,paila:prevP},{almacen:newA,lab:newL,paila:newP}));
   closeM();
 };
 window.doIngreso=async(id,from,prevA,prevL,unit,name,prevP=0)=>{
@@ -2977,23 +2961,31 @@ window.doIngreso=async(id,from,prevA,prevL,unit,name,prevP=0)=>{
   const loteTxt=loteOrigenUsado?` · Lote ${loteOrigenUsado.lote}`:'';
   if(from==='lab'&&origen==='almacen'){
     if(prevA<qty){alert(`Solo hay ${prevA} ${unit} en almacén`);return;}
-    await changeItem(doc(db,'items',id),{almacen:prevA-qty,lab:prevL+qty,...vencUpd,...lotesPayload},tx=>logTx(tx,'ingreso',`Ingreso al laboratorio desde almacén: ${name}`,`${qty} ${unit}${loteTxt}`,mkMov(name,B0,{...B0,almacen:prevA-qty,lab:prevL+qty})));
+    await changeItem(doc(db,'items',id),{almacen:prevA-qty,lab:prevL+qty,...vencUpd,...lotesPayload});
+  await addLog('ingreso',`Ingreso al laboratorio desde almacén: ${name}`,`${qty} ${unit}${loteTxt}`,mkMov(name,B0,{...B0,almacen:prevA-qty,lab:prevL+qty}));
   } else if(from==='lab'&&origen==='farmacia'){
-    await changeItem(doc(db,'items',id),{lab:prevL+qty,...vencUpd,...lotesPayload},tx=>logTx(tx,'ingreso',`Ingreso al laboratorio desde farmacia: ${name}`,`+${qty} ${unit}`,mkMov(name,B0,{...B0,lab:prevL+qty})));
+    await changeItem(doc(db,'items',id),{lab:prevL+qty,...vencUpd,...lotesPayload});
+  await addLog('ingreso',`Ingreso al laboratorio desde farmacia: ${name}`,`+${qty} ${unit}`,mkMov(name,B0,{...B0,lab:prevL+qty}));
   } else if(from==='lab'){
-    await changeItem(doc(db,'items',id),{lab:prevL+qty,...vencUpd,...lotesPayload},tx=>logTx(tx,'ingreso',`Ingreso al laboratorio (casa comercial): ${name}`,`+${qty} ${unit}`,mkMov(name,B0,{...B0,lab:prevL+qty})));
+    await changeItem(doc(db,'items',id),{lab:prevL+qty,...vencUpd,...lotesPayload});
+  await addLog('ingreso',`Ingreso al laboratorio (casa comercial): ${name}`,`+${qty} ${unit}`,mkMov(name,B0,{...B0,lab:prevL+qty}));
   } else if(from==='paila'&&origen==='almacen'){
     if(prevA<qty){alert(`Solo hay ${prevA} ${unit} en almacén`);return;}
-    await changeItem(doc(db,'items',id),{almacen:prevA-qty,paila:prevP+qty,...vencUpd,...lotesPayload},tx=>logTx(tx,'ingreso',`Ingreso a Microbiología desde almacén: ${name}`,`${qty} ${unit}${loteTxt}`,mkMov(name,B0,{...B0,almacen:prevA-qty,paila:prevP+qty})));
+    await changeItem(doc(db,'items',id),{almacen:prevA-qty,paila:prevP+qty,...vencUpd,...lotesPayload});
+  await addLog('ingreso',`Ingreso a Microbiología desde almacén: ${name}`,`${qty} ${unit}${loteTxt}`,mkMov(name,B0,{...B0,almacen:prevA-qty,paila:prevP+qty}));
   } else if(from==='paila'&&origen==='farmacia'){
-    await changeItem(doc(db,'items',id),{paila:prevP+qty,...vencUpd,...lotesPayload},tx=>logTx(tx,'ingreso',`Ingreso a Microbiología desde farmacia: ${name}`,`+${qty} ${unit}`,mkMov(name,B0,{...B0,paila:prevP+qty})));
+    await changeItem(doc(db,'items',id),{paila:prevP+qty,...vencUpd,...lotesPayload});
+  await addLog('ingreso',`Ingreso a Microbiología desde farmacia: ${name}`,`+${qty} ${unit}`,mkMov(name,B0,{...B0,paila:prevP+qty}));
   } else if(from==='paila'&&origen==='lab'){
     if(prevL<qty){alert(`Solo hay ${prevL} ${unit} en laboratorio`);return;}
-    await changeItem(doc(db,'items',id),{lab:prevL-qty,paila:prevP+qty,...vencUpd,...lotesPayload},tx=>logTx(tx,'ingreso',`Ingreso a Microbiología desde laboratorio: ${name}`,`${qty} ${unit}${loteTxt}`,mkMov(name,B0,{...B0,lab:prevL-qty,paila:prevP+qty})));
+    await changeItem(doc(db,'items',id),{lab:prevL-qty,paila:prevP+qty,...vencUpd,...lotesPayload});
+  await addLog('ingreso',`Ingreso a Microbiología desde laboratorio: ${name}`,`${qty} ${unit}${loteTxt}`,mkMov(name,B0,{...B0,lab:prevL-qty,paila:prevP+qty}));
   } else if(from==='paila'){
-    await changeItem(doc(db,'items',id),{paila:prevP+qty,...vencUpd,...lotesPayload},tx=>logTx(tx,'ingreso',`Ingreso a Microbiología (casa comercial): ${name}`,`+${qty} ${unit}`,mkMov(name,B0,{...B0,paila:prevP+qty})));
+    await changeItem(doc(db,'items',id),{paila:prevP+qty,...vencUpd,...lotesPayload});
+  await addLog('ingreso',`Ingreso a Microbiología (casa comercial): ${name}`,`+${qty} ${unit}`,mkMov(name,B0,{...B0,paila:prevP+qty}));
   } else {
-    await changeItem(doc(db,'items',id),{almacen:prevA+qty,...vencUpd,...lotesPayload},tx=>logTx(tx,'ingreso',`Ingreso al almacén: ${name}`,`+${qty} ${unit}`,mkMov(name,B0,{...B0,almacen:prevA+qty})));
+    await changeItem(doc(db,'items',id),{almacen:prevA+qty,...vencUpd,...lotesPayload});
+  await addLog('ingreso',`Ingreso al almacén: ${name}`,`+${qty} ${unit}`,mkMov(name,B0,{...B0,almacen:prevA+qty}));
   }
   closeM();
 };
@@ -3009,7 +3001,8 @@ window.doTransfer=async(id,prevA,prevL,unit,name)=>{
   if($('originLot')&&(!lot||lot.qty<qty))return alert('Revisa la cantidad disponible en el lote.');
   const upd={almacen:prevA-qty,lab:prevL+qty};
   if(lot)upd.lotes=addLoteQty(subLoteQty(it.lotes,lot.id,qty),'lab',lot.lote,lot.vencimiento,qty);
-  await changeItem(doc(db,'items',id),upd,tx=>logTx(tx,'transfer',name+': almacén → laboratorio',qty+' '+unit)); closeM();
+  await changeItem(doc(db,'items',id),upd);
+  await addLog('transfer',name+': almacén → laboratorio',qty+' '+unit); closeM();
 };
 window.doSalida=async(id,from,almacen,lab,unit,name,paila=0)=>{
   const qty=parseInt($('m-qty')?.value)||0;
@@ -3109,7 +3102,8 @@ window.doLabToPailaDirecto=async(id,prevL,prevP,unit,name)=>{
     }
   }
   // Suma directo al stock de la paila (ya está físicamente allá)
-  await changeItem(doc(db,'items',id),{lab:prevL-qty,paila:prevP+qty,...lotesPayload},tx=>logTx(tx,'transfer',`${name}: laboratorio → Microbiología (ingreso directo)`,`${qty} ${unit}${loteTxt}`,mkMov(name,{lab:prevL,paila:prevP},{lab:prevL-qty,paila:prevP+qty})));
+  await changeItem(doc(db,'items',id),{lab:prevL-qty,paila:prevP+qty,...lotesPayload});
+  await addLog('transfer',`${name}: laboratorio → Microbiología (ingreso directo)`,`${qty} ${unit}${loteTxt}`,mkMov(name,{lab:prevL,paila:prevP},{lab:prevL-qty,paila:prevP+qty}));
   closeM();
   const itm=items.find(i=>i.id===id);
   openM('preguntarRemisionPaila',id,{qty,unit,name,cat:itm?.cat||''});
@@ -3241,14 +3235,14 @@ window.doConfirmarRemManual=async()=>{
     manual:true,
     createdAt:serverTimestamp()
   };
-  await atomic(async tx=>{
+  await saveBatch(async tx=>{
     const refs=[...deltas.keys()].map(id=>doc(db,'items',id));
-    const docs=await Promise.all(refs.map(r=>tx.get(r)));
+    const docs=refs.map(ref=>items.find(i=>i.id===ref.id));
     docs.forEach((d,n)=>{
-      ensure(d.exists());const patch={};
+      ensure(d);const patch={};
       for(const [k,q] of Object.entries(deltas.get(refs[n].id))){
-        ensure(['lab','almacen','paila'].includes(k)&&q>0&&d.data()[k]>=q,'Stock insuficiente para la remisión');
-        patch[k]=d.data()[k]-q;
+        ensure(['lab','almacen','paila'].includes(k)&&q>0&&d[k]>=q,'Stock insuficiente para la remisión');
+        patch[k]=d[k]-q;
       }
       tx.update(refs[n],patch);
     });
@@ -3499,7 +3493,7 @@ window.doConfirmarRemision=async(tipo,destino)=>{
   setTimeout(()=>{ const nueva=remisiones[0]; if(nueva) generarImpresionRemision(nueva); },800);
 };
 
-window.doDelete=async(id,name)=>{ const ref=doc(db,'items',id),base=formBase;await atomic(async tx=>{const d=await tx.get(ref);ensure(ST.adminUnlocked&&d.exists()&&equalFields(base,d.data(),Object.keys(base||{}).filter(k=>k!=='id')));tx.delete(ref)}); await addLog('delete',`Eliminado: ${name}`); closeM(); };
+window.doDelete=async(id,name)=>{ if(!ST.adminUnlocked)return;await deleteDoc(doc(db,'items',id)); await addLog('delete',`Eliminado: ${name}`); closeM(); };
 
 // ── PRÉSTAMOS Y DEVOLUCIONES ──────────────────────────────────────────────────
 function renderPrestamos(){
@@ -3623,10 +3617,8 @@ window.selInsumoPrestamo=(id)=>{
 
 async function resolveLoan(tx,id){
   if(!id)return '';
-  const ref=doc(db,'prestamos',id),p=await tx.get(ref);
-  ensure(p.exists()&&p.data().estado!=='devuelto');
-  tx.update(ref,{estado:'devuelto',devueltoEn:ts()});
-  return p.data().entidad;
+  tx.update(doc(db,'prestamos',id),{estado:'devuelto',devueltoEn:ts()});
+  return prestamos.find(p=>p.id===id)?.entidad||'';
 }
 window.doCrearPrestamo=async()=>{
   const insumo=$('m-pr-insumo')?.value.trim();
@@ -3646,7 +3638,7 @@ window.doCrearPrestamo=async()=>{
     if(update)logTx(tx,incoming?'ingreso':'salida',(incoming?'Ingreso por préstamo de ':'Salida por préstamo a ')+entidad+': '+insumo,qty+' '+unit);
   };
   if(update)await changeItem(doc(db,'items',itemId),{lab:(it.lab||0)+(incoming?qty:-qty)},save);
-  else await atomic(async tx=>save(tx));
+  else await saveBatch(async tx=>save(tx));
   closeM();
 };
 
@@ -3684,7 +3676,7 @@ window.doCrearDevolucion=async(prestamoId)=>{
     logTx(tx,'transfer','Devolución a '+entidad,`${qty} ${unit} · ${insumo} · ${motivo}`);
     if(key!=='no')logTx(tx,'salida','Salida por devolución a '+entidad+': '+insumo,`${qty} ${unit} (${locations[key]})`);
   };
-  if(key==='no')await atomic(save);
+  if(key==='no')await saveBatch(save);
   else {
     if(!it||!['lab','almacen'].includes(key))return alert('Selecciona un insumo del inventario para descontar existencias.');
     const patch={[key]:(it[key]||0)-qty};
