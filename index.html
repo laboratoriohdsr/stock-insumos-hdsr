@@ -866,7 +866,7 @@ const guide=[
  ['Marqué Usar por error, ¿qué hago?','Si el producto sigue cerrado, anota el lote, retira el registro erróneo en En uso y pide al responsable conciliar la reserva y el lote con el conteo físico. Si ya se abrió, no lo registres como cerrado. No borres movimientos para corregir cantidades.'],
  ['¿Puedo recuperar algo eliminado?','Con acceso, abre la tuerca y entra en Papelera. Busca el movimiento y pulsa Restaurar antes de la limpieza de 5 días. Solo recupera el historial. Un insumo eliminado o una salida borrada no se recuperan allí. Avisa al responsable para revisar la copia de seguridad.'],
  ['¿Cómo configuro el mínimo cero?','Desbloquea Acceso, abre la ficha y escribe 0 en Mínimo. Mientras quede una unidad en uso se indicará que no hay reserva. Cuando no quede ninguna en uso ni en reserva aparecerá como agotado.'],
- ['¿Cómo reviso vencimientos?','La campana avisa desde 30 días antes. Pulsa Agregar al pedido. A 7 días vuelve en rojo si no has confirmado. Después de confirmar vuelve al día siguiente si falta un lote nuevo y el anterior sigue activo. Si marcas que no llegó, vuelve de inmediato. En seguimiento muestra los avisos pausados. Desde el día del vencimiento el aviso permanece hasta retirar el lote.'],
+ ['¿Cómo reviso vencimientos?','La campana avisa desde 30 días antes. Pulsa Agregar al pedido. A 7 días vuelve en rojo si no has confirmado. Al confirmar, el aviso se pausa hasta la fecha de vencimiento. En seguimiento muestra los avisos pausados. Desde el vencimiento, el aviso del pedido permanece hasta registrar el ingreso del reemplazo y retirar el lote anterior.'],
  ['¿Cómo preparo y recibo pedidos?','Añade insumos con el carrito. En Pedidos revisa la sugerencia y escribe la cantidad deseada. Quita lo que no necesites antes de confirmar. Al auditar indica cuánto llegó. Si ya ingresó al inventario, evita sumarlo otra vez.'],
  ['¿Cómo exporto el mes?','En Movimientos elige Por mes, selecciona el mes y pulsa Exportar CSV. El archivo contiene todos los movimientos del período, incluso si hay filtros o más páginas. Ábrelo en Excel usando UTF-8 y punto y coma.'],
 ];
@@ -901,6 +901,11 @@ function latestReorders(){
  }
  return map;
 }
+function replacementReceived(i,k,order){
+ const p=order.p;
+ const confirmed=p.confirmadoMs??p.createdAt?.toMillis?.()??p.createdAt?.seconds*1000;
+ return i.reposiciones?.some(r=>r.clave===k&&r.ms>=confirmed);
+}
 function expiryStatus(l,orders){
  const i=l.item,d=l.days,k=expiryKey(l);
  const order=orders.get(JSON.stringify([i.id,k]));
@@ -908,23 +913,31 @@ function expiryStatus(l,orders){
  const failed=order?.lines.every(x=>x.auditado&&x.llegó===false);
  const status=(label,hidden=false)=>({label,hidden,ordered:!!order&&!failed});
  if(d==null)return status('Verifica la fecha en el envase');
- if(d<=0)return status(d===0?'Vence hoy · Verifica el lote':'Vencido · Pendiente de retiro');
- if(cart)return d<=7?status('Confirma el pedido · Quedan 7 días o menos'):status('En el carrito',true);
- if(!order)return status('Pendiente de reposición');
- const {p,lines}=order;
- if(failed)return status('Pedido marcado como no recibido');
- const received=i.reposiciones?.find(r=>r.clave===k);
- const confirmed=p.createdAt?.toMillis?.()??(p.createdAt?.seconds*1000||p.confirmadoMs);
- const arrival=received?.ms;
- if(received&&arrival>=(p.confirmadoMs||confirmed)){
-   return status('Nuevo lote registrado · Sigue activo el anterior',true);
+ if(d<=0){
+   if(l.retired)return status('Lote retirado · Falta registrar el ingreso del reemplazo');
+   if(order&&!replacementReceived(i,k,order))return status('Falta registrar el lote nuevo y retirar el anterior');
+   return status('Pendiente de retirar el lote anterior');
  }
- if(confirmed&&new Date(confirmed).toDateString()===new Date().toDateString())return status('Pedido confirmado hoy',true);
- return status(lines.some(x=>x.llegó)?'Verifica el ingreso de un lote nuevo':'Pedido confirmado · Falta recibir un lote nuevo');
+ if(order){
+   if(replacementReceived(i,k,order))return status('Nuevo lote registrado · Sigue activo el anterior',true);
+   return status(failed?'Pedido marcado como no recibido':'Pedido confirmado · En espera del nuevo lote',true);
+ }
+ if(cart)return d<=7?status('Confirma el pedido · Quedan 7 días o menos'):status('En el carrito',true);
+ return status('Pendiente de reposición');
 }
 function bubbleData(){
- const orders=latestReorders();
- return items.flatMap(expiryRows).map(l=>({...l,...expiryStatus(l,orders)})).sort((a,b)=>(a.days??Infinity)-(b.days??Infinity));
+ const orders=latestReorders(),rows=items.flatMap(expiryRows);
+ const active=new Set(rows.map(l=>JSON.stringify([l.item.id,expiryKey(l)])));
+ const inventory=new Map(items.map(i=>[i.id,i]));
+ // Si se retiró primero el lote anterior, conservar el pendiente sin inventar existencias.
+ for(const [key,order] of orders){
+   if(active.has(key))continue;
+   const [id,k]=JSON.parse(key),i=inventory.get(id);
+   if(!i?.manejaVencimiento||replacementReceived(i,k,order))continue;
+   const [lote,vencimiento]=JSON.parse(k),days=diasParaVencer(vencimiento);
+   if(days!=null&&days<=0)rows.push({item:i,lote,vencimiento,days,retired:true,place:'Lote retirado',qty:0});
+ }
+ return rows.map(l=>({...l,...expiryStatus(l,orders)})).sort((a,b)=>(a.days??Infinity)-(b.days??Infinity));
 }
 function updateBell(){
  const all=bubbleData();
@@ -945,7 +958,7 @@ function paintExpiry(all,span){
  const rows=all.filter(l=>span===0?l.hidden:span===-1?l.days==null:!l.hidden&&l.days!=null&&l.days<=span);
  const view=$('expiryView');
  view.dataset.span=span;
- view.innerHTML=`<p>El carrito silencia el aviso hasta que falten 7 días. Los lotes vencidos siguen visibles mientras tengan existencias o estén en uso.</p>
+ view.innerHTML=`<p>El carrito silencia el aviso hasta que falten 7 días. Al confirmar el pedido, el aviso se pausa hasta el vencimiento. Desde entonces seguirá en rojo hasta que registres el nuevo lote y retires el anterior.</p>
  <div class="months">${[7,30,90,-1,0].map(n=>`<button class="chip ${span===n?'active':''}" onclick="alertCenter(${n})">${n===0?'En seguimiento · '+all.filter(l=>l.hidden).length:n===-1?'Sin fecha':n+' días'}</button>`).join('')}</div>
  <div class="line16"><strong>${rows.length} ${rows.length===1?'registro':'registros'}</strong><button class="btn btn-outline" onclick="this.closest('dialog').close();setTabDirect('pedidos')">Ver pedidos →</button></div>
  ${rows.map((l,index)=>`<section class="alertRow">${lotCard(l,true)}<div class="expiryAction"><span>${txt(l.label)}</span>
@@ -969,8 +982,11 @@ window.alertCenter=(span=30)=>{
 };
 
 function replacementPatch(i,lot,date){
- const keys=expiryKeys(i);
- const records=(i.reposiciones||[]).filter(r=>keys.includes(r.clave));
+ const keys=new Set(expiryKeys(i));
+ for(const p of pedidos)for(const line of p.items||[]){
+   if(line.itemId===i.id)for(const key of line.avisosVencimiento||[])keys.add(key);
+ }
+ const records=(i.reposiciones||[]).filter(r=>keys.has(r.clave));
  const patch={reposiciones:records};
  // Preservar fechas heredadas antes de que el nuevo ingreso cambie la fecha general.
  if(!i.lotes?.length&&i.vencimiento){
