@@ -1,4 +1,4 @@
-const CACHE = 'hdsr-v13';
+const CACHE = 'hdsr-v14';
 const HOME = new URL('index.html', self.registration.scope).href;
 
 async function refresh() {
@@ -15,7 +15,7 @@ self.addEventListener('activate', event => {
   event.waitUntil((async()=>{
     await self.clients.claim();
     for (const key of await caches.keys()) {
-      if (/^hdsr-v\d+$/.test(key) && Number(key.slice(6)) < 13) await caches.delete(key);
+      if (/^hdsr-v\d+$/.test(key) && Number(key.slice(6)) < 14) await caches.delete(key);
     }
   })());
 });
