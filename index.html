@@ -500,6 +500,29 @@ html,body,.app,.content{background:#eaf1f4}
 #itemList .row>div[onclick] .btn{padding:5px 4px;font-size:11px;min-width:28px}
 #itemList .row>div[onclick]{gap:4px!important}
 }
+.months{display:flex;flex-wrap:wrap;align-items:center;gap:7px;margin:10px 0 14px}
+.months .chip,.moreHistory{background:#fafcfd;border-color:#93adb6;color:#254758;padding:8px 13px}
+.months .chip.active{color:white;background:#11665f;border-color:#11665f}
+.months input{padding:6px;border-radius:8px;border:1px solid #98b4bc}
+.periodBox{background:#f8fbfc;border:1px solid #c1d5df;border-radius:12px;padding:12px 15px;margin:10px 0;font-size:13px;line-height:1.6}
+.periodBox summary{cursor:pointer;font-weight:600;padding:5px 0;color:#165864}
+.periodBox details{border-top:1px solid #dbe5ea;margin-top:5px}
+.periodBox p{overflow-wrap:anywhere}
+.periodBox .chart-bar-bg{background:#dce9ea;height:7px}
+.moreHistory{display:block;margin:14px auto}
+.log-entry{overflow-wrap:anywhere}
+.log-entry:first-child{border-radius:12px 12px 0 0}
+.content:is([data-tab=lab],[data-tab=paila]) #itemList .row>div[onclick] .btn{min-height:31px;min-width:31px;padding:6px 8px;font-size:11.5px;flex:0 1 auto}
+.content:is([data-tab=lab],[data-tab=paila]) #itemList .btn i{font-size:15px}
+@media(max-width:650px){
+.content:is([data-tab=lab],[data-tab=paila]) #itemList .row>div[onclick]{gap:6px!important;justify-content:flex-end}
+.content:is([data-tab=lab],[data-tab=paila]) #itemList .row>div[onclick] .btn{min-height:32px;padding:5px 7px}
+.months .chip{font-size:11px;padding:7px 9px}
+}
+@media(max-width:360px){
+.content:is([data-tab=lab],[data-tab=paila]) #itemList .row>div[onclick] .btn{min-width:28px;padding:5px 4px}
+}
+.dayLabel{padding:12px 0 6px;font-size:12px;font-weight:650;color:#396076}.dayLabel:first-letter{ text-transform:uppercase }.log-entry summary{cursor:pointer;color:#106760;font-size:12px;padding:4px 0}
 </style>
 </head>
 <body>
@@ -614,7 +637,84 @@ let ST = {
   logDateTo:'',
   logRangeMode:'mes'  // 'mes' | 'todo' | 'rango'
 };
-let logsRange=null; // resultados de una consulta por rango de fechas a Firestore directamente
+// Un solo período activo. Los históricos no sustituyen los datos de pedidos.
+const hist={key:'',rows:[],status:'',stop:null,month:'',expanded:false,first:{},from:'',to:'',limit:40};
+function monthShift(key,n){
+  const [y,m]=key.split('-').map(Number);
+  return mk(new Date(y,m-1+n,1));
+}
+function historySync(t){
+  const isLog=t==='log';
+  const name=isLog?'logs':'salidas';
+  const mode=isLog?ST.logRangeMode:'mes';
+  const month=hist.month||mk();
+  const key=[t,mode,month,hist.from,hist.to].join('/');
+  if(hist.key===key)return;
+  hist.stop?.();
+  hist.key=key; hist.rows=[]; hist.stop=null; hist.status=''; hist.limit=40;
+  if((!isLog&&t!=='salidas')||mode==='todo'||(mode==='rango'&&!hist.from))return;
+  const start=new Date((mode==='mes'?month+'-01':hist.from)+'T00:00:00');
+  const end=new Date((mode==='mes'?monthShift(month,1)+'-01':hist.to)+'T00:00:00');
+  if(mode==='rango')end.setDate(end.getDate()+1);
+  hist.status='Consultando registros…';
+  const q=query(collection(db,name),where('createdAt','>=',start),where('createdAt','<',end),orderBy('createdAt','desc'));
+  hist.stop=onSnapshot(q,{includeMetadataChanges:true},snap=>{
+    if(hist.key!==key)return;
+    hist.rows=snap.docs.map(d=>({...d.data(),id:d.id}));
+    hist.status=snap.metadata.fromCache?'Copia local · Los datos pueden estar incompletos.':'';
+    render();
+  },()=>{
+    if(hist.key!==key)return;
+    hist.status='No se pudo actualizar este período. Los datos pueden estar incompletos.';
+    render();
+  });
+}
+window.retryPeriod=()=>{hist.key='';render()};
+window.pickMonth=m=>{
+  hist.month=m===mk()?'':m; hist.expanded=false;
+  if(ST.tab==='log') ST.logRangeMode='mes';
+  ST.searchQ=''; ST.logTypeFilter=''; render();
+};
+window.allMonths=async()=>{
+  const name=ST.tab==='log'?'logs':'salidas';
+  hist.expanded=!hist.expanded; render();
+  if(!hist.expanded||hist.first[name])return;
+  try{
+    const s=await getDocs(query(collection(db,name),orderBy('createdAt','asc'),limit(1)));
+    if(!s.metadata.fromCache)hist.first[name]=s.empty?mk():mk(logDate(s.docs[0].data())||new Date());
+  }catch{}
+  if(hist.expanded&&['log','salidas'].includes(ST.tab))render();
+};
+function periods(){
+  const current=mk(), selected=hist.month||current;
+  const first=hist.first[ST.tab==='log'?'logs':'salidas'];
+  const choices=[current,monthShift(current,-1),monthShift(current,-2)];
+  if(hist.expanded&&first){
+    while(choices.at(-1)>first&&choices.length<1200)choices.push(monthShift(choices.at(-1),-1));
+  }
+  if(!choices.includes(selected))choices.push(selected);
+  return `<div class="months">
+    ${choices.map(m=>`<button class="chip ${selected===m?'active':''}" aria-pressed="${selected===m}" onclick="pickMonth('${m}')">${m===current?'Este mes · ':''}${mkLabel(m)}</button>`).join('')}
+    <button class="chip" onclick="allMonths()" aria-expanded="${hist.expanded}">${hist.expanded?'Ver menos':'Ver todos los meses'}</button>
+    ${hist.expanded?`<label>Ir a <input aria-label="Elegir mes" type="month" max="${current}" value="${selected}" onchange="if(this.value&&this.validity.valid)pickMonth(this.value)"></label>`:''}</div>`;
+}
+function historyNotice(){
+  return hist.status?`<div role="status" class="info-box">${hist.status} ${hist.status.startsWith('No se')?'<button class="chip" onclick="retryPeriod()">Reintentar</button>':''}</div>`:'';
+}
+function moreHistory(n){
+  return n>hist.limit?`<button class="chip moreHistory" onclick="showMoreHistory()">Ver más · ${hist.limit} de ${n}</button>`:'';
+}
+window.showMoreHistory=()=>{hist.limit+=40;renderList()};
+function receipts(){
+  const pending=enCamino.length?`<button class="chip" onclick="setTabDirect('paila')">En camino a Microbiología · ${enCamino.length} envíos</button>`:'';
+  if(!ST.adminUnlocked)return `<div class="months">${pending}<button class="chip" onclick="requireAdmin(()=>window.retryPeriod())">Consultar recepción de pedidos <i class="ti ti-lock"></i></button></div>`;
+  const lines=pedidos.filter(p=>ST.logRangeMode==='todo'||(ST.logRangeMode==='rango'?hist.from&&logDate(p)>=new Date(hist.from+'T00:00:00')&&logDate(p)<=new Date(hist.to+'T23:59:59.999'):mk(logDate(p)||new Date(0))===(hist.month||mk()))).flatMap(p=>(p.items||[]).map(i=>({...i,fecha:p.fecha})));
+  const groups=[['Pendientes',i=>!i.auditado],['No llegaron',i=>i.auditado&&i.llegó===false],['Recibidos',i=>i.auditado&&i.llegó===true]];
+  return `${pending}<div class="periodBox"><strong>Pedidos realizados en el período</strong> · Estado actual por renglón
+  ${groups.map(([label,test])=>{const rows=lines.filter(test);return `<details><summary>${label} · ${rows.length}</summary>${rows.map(i=>`<p>${txt(i.name)} · ${i.qty} ${txt(i.unit)} · ${txt(i.fecha)}</p>`).join('')||'Sin registros'}</details>`}).join('')}</div>`;
+}
+
+// // resultados de una consulta por rango de fechas a Firestore directamente
 
 // ── ACCESO ÚNICO: se desbloquea una vez para TODO, se bloquea manual o tras 20 min sin actividad ──
 const UNLOCK_KEY='hdsr_unlocked_until', UNLOCK_MS=20*60*1000;
@@ -793,10 +893,10 @@ onSnapshot(collection(db,'items'), snap=>{
 });
 
 onSnapshot(query(collection(db,'logs'),orderBy('createdAt','desc'),limit(3000)), snap=>{
-  logs=snap.docs.map(d=>({id:d.id,...d.data()})); if(ST.tab==='log') render();
+  logs=snap.docs.map(d=>({id:d.id,...d.data()})); if(ST.tab==='log'&&ST.logRangeMode==='todo') render();
 },()=>{});
 onSnapshot(query(collection(db,'pedidos'),orderBy('createdAt','desc')), snap=>{
-  pedidos=snap.docs.map(d=>({id:d.id,...d.data()})); if(ST.tab==='pedidos') render();
+  pedidos=snap.docs.map(d=>({id:d.id,...d.data()})); if(ST.tab==='pedidos'||ST.tab==='log') render();
 },()=>{});
 onSnapshot(query(collection(db,'papelera'),orderBy('deletedAt','desc'),limit(300)), snap=>{
   papelera=snap.docs.map(d=>({id:d.id,...d.data()}));
@@ -811,7 +911,7 @@ onSnapshot(query(collection(db,'remisiones'),orderBy('createdAt','desc')), snap=
 
 onSnapshot(query(collection(db,'salidas'),orderBy('createdAt','desc'),limit(500)), snap=>{
   salidas=snap.docs.map(d=>({id:d.id,...d.data()}));
-  if(ST.tab==='salidas') render();
+  if(ST.tab==='salidas'&&ST.adminUnlocked) render();
 },()=>{});
 
 onSnapshot(query(collection(db,'reportes'),orderBy('createdAt','desc')), snap=>{
@@ -831,21 +931,21 @@ onSnapshot(query(collection(db,'devoluciones'),orderBy('createdAt','desc')), sna
 
 onSnapshot(query(collection(db,'enCamino'),orderBy('createdAt','asc')), snap=>{
   enCamino=snap.docs.map(d=>({id:d.id,...d.data()}));
-  if(ST.tab==='paila') render();
+  if(ST.tab==='paila'||ST.tab==='log') render();
 },()=>{});
 
 loadCfg();
 
 // ── NAVIGATION ───────────────────────────────────────────────────────────────
 window.setTab=(t,el)=>{
-  ST.tab=t; ST.searchQ=''; ST.catFilter=''; ST.statFilter='';
+  hist.month='';hist.expanded=false;ST.logRangeMode='mes';ST.logTypeFilter='';ST.areaFilter=''; ST.tab=t; ST.searchQ=''; ST.catFilter=''; ST.statFilter='';
   localStorage.setItem('hdsr_lastTab',t);
   document.querySelectorAll('.tab').forEach(x=>x.classList.remove('active'));
   if(el) el.classList.add('active');
   render();
 };
 window.setTabDirect=(t)=>{
-  ST.tab=t; ST.searchQ=''; ST.catFilter=''; ST.statFilter='';
+  hist.month='';hist.expanded=false;ST.logRangeMode='mes';ST.logTypeFilter='';ST.areaFilter=''; ST.tab=t; ST.searchQ=''; ST.catFilter=''; ST.statFilter='';
   localStorage.setItem('hdsr_lastTab',t);
   const map=['total','almacen','lab','paila','uso','log','pedidos','remisiones','salidas','reportes','prestamos'];
   document.querySelectorAll('.tab').forEach((el,i)=>el.classList.toggle('active',map[i]===t));
@@ -855,6 +955,9 @@ window.setTabDirect=(t)=>{
 function render(){
   const c=$('content'); if(!c) return;
   const t=ST.tab;
+  historySync(t);
+  const focusSearch=document.activeElement?.id==='mainSearch';
+  const cursor=focusSearch?document.activeElement.selectionStart:0;
   c.dataset.tab=t;
   if(t==='total')        c.innerHTML=renderTotal();
   else if(t==='almacen')  c.innerHTML=renderAlmacen();
@@ -877,7 +980,23 @@ function render(){
     el.setAttribute('aria-pressed',el.classList.contains('active-filter'));
     el.onkeydown=e=>{if(['Enter',' '].includes(e.key)){e.preventDefault();el.click();}};
   });
+  const archiveSelector={pedidos:'.pedido-card',remisiones:'.pedido-card',reportes:'.card-body>.row',papelera:'.log-entry'}[t];
+  if(archiveSelector){
+    const entries=Array.from(c.querySelectorAll(archiveSelector));
+    if(entries.length>12){
+      const more=document.createElement('button');
+      more.className='chip moreHistory';
+      entries.at(-1).after(more);
+      function page(n){
+        entries.forEach((el,i)=>el.style.display=i<n?'':'none');
+        more.textContent=n>=entries.length?'Ver menos':'Ver más · '+n+' de '+entries.length;
+        more.onclick=()=>page(n>=entries.length?12:n+12);
+      }
+      page(12);
+    }
+  }
   rebindSearch();
+  if(focusSearch&&$('mainSearch')){$('mainSearch').focus({preventScroll:true});$('mainSearch').setSelectionRange(cursor,cursor);}
 }
 
 // ── SEARCH: bind input events after render without replacing element ──────────
@@ -885,7 +1004,7 @@ function rebindSearch(){
   const inp=$('mainSearch');
   if(inp && !inp._bound){
     inp._bound=true;
-    inp.addEventListener('input', function(){ ST.searchQ=this.value; renderList(); });
+    inp.addEventListener('input', function(){ ST.searchQ=this.value; hist.limit=40; renderList(); });
   }
 }
 
@@ -899,6 +1018,7 @@ function renderList(){
   else if(t==='lab')    listEl.innerHTML=listLab();
   else if(t==='paila')  listEl.innerHTML=listPaila();
   else if(t==='uso')    listEl.innerHTML=listUso();
+  else if(t==='salidas')listEl.innerHTML=listSalidas();
   else if(t==='log')    listEl.innerHTML=listLog();
 }
 
@@ -907,15 +1027,18 @@ function applyFilters(source){
   let r=[...source];
   if(ST.catFilter)  r=r.filter(i=>i.cat===ST.catFilter);
   if(ST.areaFilter) r=r.filter(i=>(i.areas||[]).includes(ST.areaFilter));
-  const stockOf=i=>i.almacen+i.lab+(ST.tab==="total"?(i.paila||0):0);
+  const stockOf=i=>ST.tab==='almacen'?i.almacen:ST.tab==='paila'?i.almacen+(i.paila||0):i.almacen+i.lab+(ST.tab==='total'?(i.paila||0):0);
+  // Laboratorio y Microbiología ya aplican sus reglas específicas en la lista.
+  if(ST.tab==='almacen'||ST.tab==='total'){
   if(ST.statFilter==='bajo')    r=r.filter(i=>stockOf(i)>0&&stockOf(i)<=i.min);
   if(ST.statFilter==='agotado') r=r.filter(i=>!stockOf(i));
+  }
   if(ST.searchQ){ const q=norm(ST.searchQ); r=r.filter(i=>norm(i.name).includes(q)||norm(i.cat).includes(q)||norm(i.sinonimos).includes(q)); }
   if(ST.sortBy==='name')    r.sort((a,b)=>a.name.localeCompare(b.name,'es'));
   else if(ST.sortBy==='stock')   r.sort((a,b)=>stockOf(b)-stockOf(a));
   else if(ST.sortBy==='almacen') r.sort((a,b)=>b.almacen-a.almacen);
   else if(ST.sortBy==='lab')     r.sort((a,b)=>b.lab-a.lab);
-  else if(ST.sortBy==='uso')     r.sort((a,b)=>(b.usoItems?.length||0)-(a.usoItems?.length||0));
+  else if(ST.sortBy==='uso')     r.sort((a,b)=>(b.usoItems?.length||0)+(b.pailaUsoItems?.length||0)-(a.usoItems?.length||0)-(a.pailaUsoItems?.length||0));
   return r;
 }
 
@@ -1135,7 +1258,7 @@ function renderPaila(){
     <div class="stat" style="border-color:rgba(255,179,71,.3)"><div class="stat-val" style="color:#965300">${tP}</div><div class="stat-lbl">Unidades en stock</div></div>
     <div class="stat" style="border-color:rgba(255,179,71,.3)"><div class="stat-val" style="color:#965300">${items.reduce((a,i)=>a+(i.pailaUsoItems?.length||0),0)}</div><div class="stat-lbl">En uso</div></div>
     <div class="stat clickable ${ST.statFilter==='bajo'?'active-filter':''}" onclick="window._setStatFilter('bajo')"><div class="stat-val" style="color:${nBajos?'#965300':'#00766D'}">${nBajos}</div><div class="stat-lbl">Stock bajo ${nBajos?'(ver)':''}</div></div>
-    <div class="stat clickable ${ST.statFilter==='agotado'?'active-filter':''}" onclick="window._setStatFilter('agotado')"><div class="stat-val" style="color:${nAgot?'#C53646':'#00766D'}">${nAgot}</div><div class="stat-lbl">Micro agotada+uso ${nAgot?'(ver)':''}</div></div>
+    <div class="stat clickable ${ST.statFilter==='agotado'?'active-filter':''}" onclick="window._setStatFilter('agotado')"><div class="stat-val" style="color:${nAgot?'#C53646':'#00766D'}">${nAgot}</div><div class="stat-lbl">Sin stock y en uso ${nAgot?'(ver)':''}</div></div>
   </div>
   ${ST.statFilter==='bajo'?`<div class="info-box" style="margin-bottom:8px;border-color:rgba(255,179,71,.4);color:#965300"><b>Stock total bajo (almacén + Microbiología)</b> · <button onclick="window._setStatFilter('')" style="background:none;border:none;color:#965300;cursor:pointer;font-size:12px">✕ Quitar filtro</button></div>`:''}
   ${ST.statFilter==='agotado'?`<div class="info-box" style="margin-bottom:8px;border-color:rgba(255,179,71,.4);color:#965300"><b>Sin stock en Paila pero con insumos en uso</b> · <button onclick="window._setStatFilter('')" style="background:none;border:none;color:#965300;cursor:pointer;font-size:12px">✕ Quitar filtro</button></div>`:''}
@@ -1271,7 +1394,7 @@ const LOG_BUCKETS=[
   {key:'usos',label:'Usos'},{key:'traslados',label:'Traslados'},{key:'pedidos',label:'Pedidos'},{key:'otros',label:'Otros'}
 ];
 function logDate(e){
-  if(e.createdAt?.seconds) return new Date(e.createdAt.seconds*1000);
+  if(e.createdAt?.seconds!=null) return new Date(e.createdAt.seconds*1000);
   try{ const p=(e.time||'').split(', ')[0].split('/'); if(p.length===3) return new Date(+p[2],+p[1]-1,+p[0]); }catch{}
   return null;
 }
@@ -1291,19 +1414,20 @@ function renderMovLedger(mov){
     ${parts.join('<br>')}<br><span style="color:#526977;font-size:10px">Total insumo: ${tB} → ${tA}</span>
   </div>`;
 }
+function periodLogs(){return ST.logRangeMode==='todo'?logs:hist.rows;}
 function renderLog(){
-  const consumo={};
-  logs.forEach(e=>{
-    if(e.type==='salida'||e.type==='uso'){
-      let m=''; try{const p=e.time.split(', ')[0].split('/');if(p.length===3)m=`${p[2]}-${p[1].padStart(2,'0')}`;}catch{}
-      if(!m) return;
-      const name=(e.text.match(/^(?:Salida|En uso): (.+)$/)||[])[1]||e.text;
+  const consumo=Object.create(null);
+  periodLogs().forEach(e=>{
+    if((e.type==='salida'&&e.text?.startsWith('Salida: '))||e.type==='uso'){
+      const date=logDate(e);if(!date)return;
+      const m=mk(date);
+      const name=e.mov?.name||(e.text||'').replace(/^(?:Salida|En uso(?: \(Micro\))?): /,'');
       const qty=parseInt((e.detail||'').match(/^(\d+)/)?.[1]||'1');
-      if(!consumo[m])consumo[m]={};
+      if(!consumo[m])consumo[m]=Object.create(null);
       consumo[m][name]=(consumo[m][name]||0)+qty;
     }
   });
-  const meses=Object.keys(consumo).sort().reverse().slice(0,6);
+  const meses=Object.keys(consumo).sort().reverse();
   let statsH='';
   if(meses.length){
     statsH=`<div class="sec-title">Estadística de consumo mensual</div>`;
@@ -1320,46 +1444,52 @@ function renderLog(){
         <button class="btn btn-danger btn-sm" onclick="window.openM('borrarDesde')"><i class="ti ti-calendar-minus"></i> Borrar desde fecha</button>
         <button class="btn btn-danger btn-sm" onclick="window.openM('borrarTodos')"><i class="ti ti-trash"></i> Borrar todos</button>
       </div>`
-    :`<div style="margin-bottom:10px" class="no-print"><button class="btn btn-ghost btn-sm" onclick="window.requireAdmin(()=>{ST.adminUnlocked=true;render();})"><i class="ti ti-lock"></i> Gestionar movimientos</button></div>`;
+    :`<div style="margin-bottom:10px" class="no-print"><button class="btn btn-ghost btn-sm" onclick="window.requireAdmin(()=>window.retryPeriod())"><i class="ti ti-lock"></i> Gestionar movimientos</button></div>`;
 
   const rangeCtrl=`<div class="filter-bar" style="margin-bottom:6px">
-    <button class="chip ${ST.logRangeMode==='mes'?'active':''}" onclick="window._setLogRange('mes')">Último mes</button>
-    <button class="chip ${ST.logRangeMode==='todo'?'active':''}" onclick="window._setLogRange('todo')">Todo lo cargado</button>
+    <button class="chip ${ST.logRangeMode==='mes'?'active':''}" onclick="window._setLogRange('mes')">Por mes</button>
+    <button class="chip ${ST.logRangeMode==='todo'?'active':''}" onclick="window._setLogRange('todo')">Últimos 3.000</button>
     <button class="chip ${ST.logRangeMode==='rango'?'active':''}" onclick="window._setLogRange('rango')">Rango de fechas</button>
   </div>
+  ${ST.logRangeMode==='mes'?periods():''}
   ${ST.logRangeMode==='rango'?`<div style="display:flex;gap:6px;align-items:center;margin-bottom:10px;flex-wrap:wrap">
-    <input type="date" id="logDesde" value="${ST.logDateFrom}" style="background:#F4F8F8;border:1px solid #DBE6E7;border-radius:6px;padding:6px 8px;color:#173544;font-size:12px">
+    <input type="date" id="logDesde" aria-label="Desde" onchange="ST.logDateFrom=this.value" value="${ST.logDateFrom}" style="background:#F4F8F8;border:1px solid #DBE6E7;border-radius:6px;padding:6px 8px;color:#173544;font-size:12px">
     <span style="color:#526977;font-size:12px">a</span>
-    <input type="date" id="logHasta" value="${ST.logDateTo}" style="background:#F4F8F8;border:1px solid #DBE6E7;border-radius:6px;padding:6px 8px;color:#173544;font-size:12px">
+    <input type="date" id="logHasta" aria-label="Hasta" onchange="ST.logDateTo=this.value" value="${ST.logDateTo}" style="background:#F4F8F8;border:1px solid #DBE6E7;border-radius:6px;padding:6px 8px;color:#173544;font-size:12px">
     <button class="btn btn-accent btn-sm" onclick="window.cargarRangoLogs()"><i class="ti ti-search"></i> Buscar</button>
   </div>`:''}
   <div class="filter-bar" style="margin-bottom:10px">
-    ${LOG_BUCKETS.map(b=>`<button class="chip ${ST.logTypeFilter===b.key?'active':''}" onclick="window._setLogType('${b.key}')">${txt(b.label)}</button>`).join('')}
+    ${LOG_BUCKETS.map(b=>`<button class="chip ${ST.logTypeFilter===b.key?'active':''}" onclick="window._setLogType('${b.key}')">${txt(b.label)} · ${periodLogs().filter(e=>!b.key||(LOG_META[e.type]?.bucket||'otros')===b.key).length}</button>`).join('')}
   </div>`;
 
-  return `${statsH}<div class="sec-title" style="margin-top:${meses.length?'8px':'2px'}">Registro de movimientos</div>${rangeCtrl}${adminCtrl}
-  ${searchBarHTML('Buscar en movimientos...')}<div id="itemList">${listLog()}</div>`;
+  return `${rangeCtrl}${historyNotice()}
+  ${ST.logRangeMode==='rango'&&!hist.from?'<div class="info-box">Elige las fechas y pulsa Buscar.</div>':`
+  ${ST.logRangeMode==='rango'?`<b>${hist.from} — ${hist.to}</b>`:''}
+  ${receipts()}
+  ${statsH?`<details class="periodBox"><summary>Consumo mensual · 10 principales por mes</summary>${statsH}</details>`:''}
+  ${searchBarHTML('Buscar movimiento, insumo o destino…')}<div id="itemList">${listLog()}</div>`}
+  <details class="periodBox"><summary>Administrar historial</summary>Las acciones masivas afectan los últimos ${logs.length} movimientos cargados, independientemente del mes elegido.${adminCtrl}</details>`;
 }
 function listLog(){
   const q=norm(ST.searchQ);
-  let source = (ST.logRangeMode==='rango' && logsRange) ? logsRange : logs;
-  let vis=[...source];
-  if(ST.logRangeMode==='mes'){
-    const limite=new Date(); limite.setDate(limite.getDate()-30);
-    vis=vis.filter(e=>{ const d=logDate(e); return d? d>=limite : true; });
-  }
+  let vis=periodLogs();
   if(ST.logTypeFilter){
     vis=vis.filter(e=>(LOG_META[e.type]?.bucket||'otros')===ST.logTypeFilter);
   }
   if(q){
     vis=vis.filter(e=>norm(e.text).includes(q)||norm(e.detail).includes(q)||norm(e.mov?.name).includes(q));
   }
+  if(!vis.length&&hist.status)return "";
   if(!vis.length) return `<div class="empty"><i class="ti ti-history"></i><span>Sin movimientos${q?' que coincidan':''}</span></div>`;
   let h=`<div class="card"><div class="card-body">`;
-  vis.forEach(e=>{
+  let day='';
+  h+=`<div class="sec-title">${vis.length} movimientos</div>`;
+  vis.slice(0,hist.limit).forEach(e=>{
+    const date=logDate(e)?.toLocaleDateString('es-CO',{weekday:'long',day:'numeric',month:'long',year:'numeric'});
+    if(date&&date!==day){day=date;h+=`<div class="dayLabel">${day}</div>`;}
     const meta=LOG_META[e.type]||{icon:'·',color:'#526977',bg:'rgba(144,160,178,.1)'};
     const delBtn=ST.adminUnlocked?`<button class="btn btn-ghost btn-sm no-print" onclick="window.borrarLog('${e.id}')" title="Eliminar"><i class="ti ti-trash" style="color:#C53646"></i></button>`:'';
-    const ledger=e.mov?renderMovLedger(e.mov):'';
+    const ledger=e.mov?`<details><summary>Ver cambios de stock</summary>${renderMovLedger(e.mov)}</details>`:'';
     h+=`<div class="log-entry">
       <div class="log-icon" style="background:${meta.bg}"><span style="color:${meta.color}">${meta.icon}</span></div>
       <div style="flex:1;min-width:0">
@@ -1370,26 +1500,44 @@ function listLog(){
       </div>${delBtn}
     </div>`;
   });
-  return h+`</div></div>`;
+  return h+`</div></div>`+moreHistory(vis.length);
 }
-window._setLogRange=(mode)=>{ ST.logRangeMode=mode; if(mode!=='rango') logsRange=null; render(); };
-window._setLogType=(t)=>{ ST.logTypeFilter=t; render(); };
-window.cargarRangoLogs=async()=>{
-  const desde=$('logDesde')?.value, hasta=$('logHasta')?.value;
-  if(!desde||!hasta){alert('Selecciona ambas fechas');return;}
-  ST.logDateFrom=desde; ST.logDateTo=hasta;
-  const dFrom=new Date(desde+'T00:00:00');
-  const dTo=new Date(hasta+'T23:59:59');
-  try{
-    const snap=await getDocs(query(collection(db,'logs'),where('createdAt','>=',dFrom),where('createdAt','<=',dTo),orderBy('createdAt','desc')));
-    logsRange=snap.docs.map(d=>({id:d.id,...d.data()}));
-  }catch(e){
-    logsRange=logs.filter(l=>{ const d=logDate(l); return d&&d>=dFrom&&d<=dTo; });
-  }
-  render();
+window._setLogRange=mode=>{ST.logRangeMode=mode;hist.limit=40;render();};
+window._setLogType=t=>{ST.logTypeFilter=t;hist.limit=40;render();};
+window.cargarRangoLogs=()=>{
+  const from=$('logDesde').value,to=$('logHasta').value;
+  if(!from||!to||from>to)return alert('Selecciona un rango válido.');
+  hist.from=ST.logDateFrom=from;hist.to=ST.logDateTo=to;window.retryPeriod();
 };
 
-// ── PEDIDOS ───────────────────────────────────────────────────────────────────
+function orderUsage(){
+  const months=[mk(),monthShift(mk(),-1)];
+  const result=Object.create(null),mirrors=new Map();
+  function count(e,name,n,dest,source){
+    const date=logDate(e);
+    if(!name||!date||!months.includes(mk(date)))return;
+    if(source!=='uso'){
+      const matches=s=>norm(dest).includes(norm(s));
+      if((cfg.remisionServices||[]).some(matches))return;
+      if(cfg.usoServices?.length&&!cfg.usoServices.some(matches))return;
+      // Cada salida ordinaria se escribe también como movimiento. Emparejar una a una.
+      const k=JSON.stringify([name,n,norm(dest),mk(date),date.getDate()]);
+      if(source==='salidas')mirrors.set(k,(mirrors.get(k)||0)+1);
+      else if(mirrors.get(k)){mirrors.set(k,mirrors.get(k)-1);return;}
+    }
+    result[name]??={a:0,p:0};
+    result[name][months[0]===mk(date)?'a':'p']+=n;
+  }
+  salidas.forEach(e=>count(e,e.name,Number(e.qty||0),e.dest,'salidas'));
+  for(const e of logs){
+    if(e.type==='uso')count(e,e.mov?.name||e.text.replace(/^En uso(?: \(Micro\))?: /,''),1,'','uso');
+    if(e.type==='salida'&&e.text?.startsWith('Salida: ')){
+      const dest=(e.detail||'').match(/→\s*(.*?)\s*\((?:almacén|laboratorio|La Paila)\)/i)?.[1]||'';
+      count(e,e.text.slice(8),parseInt(e.detail)||1,dest,'logs');
+    }
+  }
+  return result;
+}
 function renderPedidos(){
   if(!ST.adminUnlocked) return `<div class="lock-screen">
     <i class="ti ti-shopping-cart" style="color:#7050AE"></i>
@@ -1400,42 +1548,7 @@ function renderPedidos(){
     <span id="pinError" style="color:#C53646;font-size:12px;display:none">Contraseña incorrecta</span>
   </div>`;
 
-  const hoy=new Date(), mkA=mk(hoy), mkP=mk(new Date(hoy.getFullYear(),hoy.getMonth()-1,1));
-  const remSvcs=cfg.remisionServices||[];
-  const usoSvcs=cfg.usoServices||[];
-  const cRef={};
-
-  // Consumo desde logs: uso siempre cuenta; salidas solo si el destino está en usoServices
-  logs.forEach(e=>{
-    if(e.type!=='salida'&&e.type!=='uso') return;
-    let m=''; try{const p=e.time.split(', ')[0].split('/');if(p.length===3)m=`${p[2]}-${p[1].padStart(2,'0')}`;}catch{}
-    if(m!==mkA&&m!==mkP) return;
-    if(e.type==='salida'){
-      const destMatch=(e.detail||'').match(/→\s*(.+?)\s*\(/);
-      const dest=destMatch?destMatch[1].trim():'';
-      // Solo cuenta si el servicio está en usoServices (si usoServices está vacío, cuenta todo lo que no sea remisión)
-      const esRemision=remSvcs.some(s=>dest.toLowerCase().includes(s.toLowerCase()));
-      if(esRemision) return;
-      if(usoSvcs.length>0&&!usoSvcs.some(s=>dest.toLowerCase().includes(s.toLowerCase()))) return;
-    }
-    const name=(e.text.match(/^(?:Salida|En uso): (.+)$/)||[])[1]||e.text;
-    const qty=parseInt((e.detail||'').match(/^(\d+)/)?.[1]||'1');
-    if(!cRef[name])cRef[name]={a:0,p:0};
-    if(m===mkA)cRef[name].a+=qty; else cRef[name].p+=qty;
-  });
-  // También desde colección salidas
-  salidas.forEach(e=>{
-    let m='';
-    if(e.createdAt?.seconds){ m=mk(new Date(e.createdAt.seconds*1000)); }
-    if(m!==mkA&&m!==mkP) return;
-    const dest=e.dest||'';
-    const esRemision=remSvcs.some(s=>dest.toLowerCase().includes(s.toLowerCase()));
-    if(esRemision) return;
-    if(usoSvcs.length>0&&!usoSvcs.some(s=>dest.toLowerCase().includes(s.toLowerCase()))) return;
-    const name=e.name||''; if(!name) return;
-    if(!cRef[name])cRef[name]={a:0,p:0};
-    if(m===mkA)cRef[name].a+=e.qty||0; else cRef[name].p+=e.qty||0;
-  });
+  const cRef=orderUsage();
 
   const listaPedido=items.filter(i=>i._pedidoPendiente);
   let h=`<div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px">
@@ -1443,6 +1556,7 @@ function renderPedidos(){
     ${listaPedido.length?`<button class="btn btn-purple btn-sm" onclick="window.confirmarPedidoInline()"><i class="ti ti-check"></i> Confirmar pedido</button>`:''}
   </div>`;
 
+  if(listaPedido.length&&(salidas.length>=500||logs.length>=3000))h+='<div class="info-box">La referencia de consumo usa los últimos 3.000 movimientos y 500 salidas disponibles. Verifica las cantidades antes de confirmar.</div>';
   if(!listaPedido.length){
     h+=`<div class="empty" style="padding:16px"><i class="ti ti-shopping-cart"></i><span style="font-size:12px">Agrega insumos desde Total o Laboratorio con <i class="ti ti-shopping-cart"></i></span></div>`;
   } else {
@@ -1540,6 +1654,7 @@ function renderPapelera(){
       <button class="btn btn-ghost btn-sm" onclick="window.lockAll()"><i class="ti ti-logout"></i> Bloquear</button>
     </div>
   </div>`;
+  h+='<div class="info-box">La papelera se limpia automáticamente después de 5 días. Al restaurar un movimiento se conserva su fecha original.</div>';
   if(!papelera.length) return h+`<div class="empty"><i class="ti ti-trash"></i><span>Papelera vacía</span></div>`;
   h+=`<div class="card"><div class="card-body">`;
   papelera.forEach(e=>{
@@ -2169,18 +2284,7 @@ window.openM=(type,...args)=>{
   } else if(type==='confirmarPedido'){
     const lista=items.filter(i=>i._pedidoPendiente);
     if(!lista.length) return;
-    const hoy=new Date(), mkA=mk(hoy), mkP=mk(new Date(hoy.getFullYear(),hoy.getMonth()-1,1));
-    const cRef2={};
-    logs.forEach(e=>{
-      if(e.type==='salida'||e.type==='uso'){
-        let m=''; try{const p=e.time.split(', ')[0].split('/');if(p.length===3)m=`${p[2]}-${p[1].padStart(2,'0')}`;}catch{}
-        if(m!==mkA&&m!==mkP) return;
-        const name=(e.text.match(/^(?:Salida|En uso): (.+)$/)||[])[1]||e.text;
-        const qty=parseInt((e.detail||'').match(/^(\d+)/)?.[1]||'1');
-        if(!cRef2[name])cRef2[name]={a:0,p:0};
-        if(m===mkA)cRef2[name].a+=qty; else cRef2[name].p+=qty;
-      }
-    });
+    const cRef2=orderUsage();
     const rows=lista.map((item,i)=>{ const r=cRef2[item.name]||{};
       const stockTotal=(item.almacen||0)+(item.lab||0)+(item.paila||0);
       return `
@@ -2783,9 +2887,10 @@ window.doRechazarEnCamino=async(enCaminoId)=>{
 
 // ── BORRADO LOGS ──────────────────────────────────────────────────────────────
 window.borrarLog=async(id)=>{
-  const e=logs.find(l=>l.id===id); if(!e) return;
-  await addDoc(collection(db,'papelera'),{...e,deletedAt:serverTimestamp(),deletedTime:ts()});
-  await deleteDoc(doc(db,'logs',id));
+  const e=periodLogs().find(l=>l.id===id); if(!e||!ST.adminUnlocked||!confirm('¿Mover este movimiento a la papelera?')) return;
+  const batch=writeBatch(db);
+  batch.set(doc(collection(db,'papelera')),{...e,deletedAt:serverTimestamp(),deletedTime:ts()});
+  batch.delete(doc(db,'logs',id));await batch.commit();
 };
 window.doBorrarDesde=async(fechaStr)=>{
   const lim=new Date(fechaStr+'T00:00:00'); if(isNaN(lim)){alert('Fecha inválida');return;}
@@ -2797,7 +2902,11 @@ window.doBorrarDesde=async(fechaStr)=>{
   await batch.commit();
 };
 window.doBorrarTodos=async()=>{ closeM(); const batch=writeBatch(db); for(const e of logs){batch.set(doc(collection(db,'papelera')),{...e,deletedAt:serverTimestamp(),deletedTime:ts()});batch.delete(doc(db,'logs',e.id));} await batch.commit(); };
-window.restaurarLog=async(pid)=>{ const e=papelera.find(p=>p.id===pid); if(!e) return; const{id:_,deletedAt:_da,deletedTime:_dt,...ld}=e; await addDoc(collection(db,'logs'),{...ld,createdAt:serverTimestamp()}); await deleteDoc(doc(db,'papelera',pid)); };
+window.restaurarLog=async(pid)=>{ const e=papelera.find(p=>p.id===pid); if(!e||!ST.adminUnlocked)return;
+  const{id:_,deletedAt:_da,deletedTime:_dt,...ld}=e;
+  const batch=writeBatch(db);
+  batch.set(doc(collection(db,'logs')),{...ld,createdAt:ld.createdAt||logDate(ld)||serverTimestamp()});
+  batch.delete(doc(db,'papelera',pid));await batch.commit(); };
 // ── REMISIONES ────────────────────────────────────────────────────────────────
 // ── REMISIÓN MANUAL (crear desde cero) ─────────────────────────────────────────
 window.iniciarRemisionManual=()=>{
@@ -3163,7 +3272,7 @@ function renderPrestamos(){
       </div>`;
     });
     if(devueltos.length){
-      h+=`<div style="font-size:11px;color:#526977;margin:10px 0 4px;font-weight:600">Finalizados (${devueltos.length})</div>`;
+      h+=`<details class="periodBox"><summary>Préstamos finalizados (${devueltos.length})</summary>`;
       devueltos.forEach(p=>{
         h+=`<div class="row" style="opacity:.55">
           <div style="flex:1;min-width:0">
@@ -3173,6 +3282,7 @@ function renderPrestamos(){
           <button class="btn btn-ghost btn-sm" onclick="window.doDeletePrestamo('${p.id}')"><i class="ti ti-trash" style="color:#C53646"></i></button>
         </div>`;
       });
+      h+='</details>';
     }
     h+=`</div></div>`;
   }
@@ -3487,39 +3597,33 @@ window.imprimirReporte=(id)=>{
 
 // ── SALIDAS ───────────────────────────────────────────────────────────────────
 function renderSalidas(){
-  // Estadística mensual
-  const consumo={};
-  salidas.forEach(e=>{
-    let m=''; try{const p=e.time.split(', ')[0].split('/');if(p.length===3)m=`${p[2]}-${p[1].padStart(2,'0')}`;}catch{}
-    if(!m) return;
-    if(!consumo[m])consumo[m]={};
-    const key=`${e.name}||${e.dest}`;
-    if(!consumo[m][key])consumo[m][key]={name:e.name,dest:e.dest,unit:e.unit,qty:0};
-    consumo[m][key].qty+=e.qty||0;
-  });
-  const meses=Object.keys(consumo).sort().reverse().slice(0,6);
-  let h='';
-  if(meses.length){
-    h+=`<div class="sec-title">Estadística mensual de salidas</div>`;
-    meses.forEach(m=>{
-      const entries=Object.values(consumo[m]).sort((a,b)=>b.qty-a.qty).slice(0,15);
-      const max=entries[0]?.qty||1;
-      h+=`<div style="margin-bottom:14px"><div style="font-size:12px;font-weight:600;color:#C53646;margin-bottom:7px;padding-bottom:4px;border-bottom:1px solid #DBE6E7">${mkLabel(m)}</div>`;
-      entries.forEach(e=>{ h+=`<div class="chart-bar-wrap"><div class="chart-bar-label"><span>${txt(e.name)} <span style="color:#526977;font-size:10px">→ ${txt(e.dest)}</span></span><span style="color:#C53646">${e.qty} ${txt(e.unit||'')}</span></div><div class="chart-bar-bg"><div class="chart-bar-fill" style="width:${Math.round(e.qty/max*100)}%;background:#C53646"></div></div></div>`; });
-      h+=`</div>`;
-    });
-    h+=`<div class="section-divider"></div>`;
+  return `${periods()}${historyNotice()}${searchBarHTML('Buscar insumo, destino, origen o categoría…')}
+    <div id="itemList">${listSalidas()}</div>
+    ${ST.adminUnlocked?`<details class="periodBox"><summary>Administrar historial</summary>
+    <button class="btn btn-danger" onclick="if(confirm('¿Eliminar las últimas ${salidas.length} salidas cargadas de todos los meses? Esta acción es permanente.'))window.doVaciarSalidas()">Eliminar las últimas ${salidas.length} salidas de todos los meses</button></details>`:''}`;
+}
+function listSalidas(){
+  const q=norm(ST.searchQ);
+  const rows=hist.rows.filter(e=>!q||[e.name,e.dest,e.desde,e.cat].some(v=>norm(v).includes(q)));
+  if(!rows.length)return hist.status?'':`<div class="empty">Sin salidas ${q?'que coincidan con la búsqueda':'en este mes'}</div>`;
+  const units=new Map(),totals=new Map();
+  for(const e of rows){
+    const unit=e.unit||'sin unidad';
+    units.set(unit,(units.get(unit)||0)+Number(e.qty||0));
+    const key=JSON.stringify([e.name,e.dest,unit]);
+    const line=totals.get(key)||{name:e.name,dest:e.dest,unit,qty:0};
+    line.qty+=Number(e.qty||0);totals.set(key,line);
   }
-  h+=`<div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px">
-    <div class="sec-title" style="margin:0;color:#C53646">Historial de salidas (${salidas.length})</div>
-    ${ST.adminUnlocked?`<button class="btn btn-danger btn-sm" onclick="if(confirm('¿Eliminar TODAS las salidas?'))window.doVaciarSalidas()"><i class="ti ti-trash"></i> Vaciar</button>`:`<button class="btn btn-ghost btn-sm" onclick="window.requireAdmin(()=>{ST.adminUnlocked=true;render();})"><i class="ti ti-lock"></i> Gestionar</button>`}
-  </div>`;
-  if(!salidas.length){
-    h+=`<div class="empty"><i class="ti ti-door-exit"></i><span style="color:#526977">No hay salidas registradas aún.<br><span style="font-size:11px">Las salidas se registran al dar salida desde Almacén, Lab o Microbiología.</span></span></div>`;
-    return h;
-  }
-  h+=`<div class="card"><div class="card-body">`;
-  salidas.forEach(e=>{
+  const sorted=[...totals.values()].sort((a,b)=>b.qty-a.qty);
+  let h=`<div class="periodBox"><strong>${mkLabel(hist.month||mk())} · ${rows.length} salidas${q?' filtradas':''}</strong>
+    <p>${[...units].map(([u,n])=>n+' '+txt(u)).join(' · ')}</p>
+    <details><summary>Totales por insumo y destino</summary>
+    ${sorted.map(e=>`<p><b>${e.qty} ${txt(e.unit)}</b> · ${txt(e.name)} → ${txt(e.dest)}</p><div class="chart-bar-bg"><div class="chart-bar-fill" style="width:${100*e.qty/(sorted[0].qty||1)}%"></div></div>`).join('')}</details></div>
+    <div class="card"><div class="card-body">`;
+  let day='';
+  rows.slice(0,hist.limit).forEach(e=>{
+    const date=logDate(e)?.toLocaleDateString('es-CO',{weekday:'long',day:'numeric',month:'long'});
+    if(date&&date!==day){day=date;h+=`<div class="dayLabel">${day}</div>`;}
     const delBtn=ST.adminUnlocked?`<button class="btn btn-ghost btn-sm" onclick="window.doDeleteSalida('${e.id}')" title="Eliminar"><i class="ti ti-trash" style="color:#C53646"></i></button>`:'';
     h+=`<div class="log-entry">
       <div class="log-icon" style="background:rgba(232,72,74,.12)"><span style="color:#C53646">↑</span></div>
@@ -3530,12 +3634,12 @@ function renderSalidas(){
       </div>${delBtn}
     </div>`;
   });
-  return h+`</div></div>`;
+  return h+`</div></div>`+moreHistory(rows.length);
 }
 
 window.doDeleteSalida=async(id)=>{
   if(!ST.adminUnlocked){requireAdmin(()=>{ST.adminUnlocked=true;});return;}
-  await deleteDoc(doc(db,'salidas',id));
+  if(confirm('¿Eliminar esta salida del historial permanentemente?'))await deleteDoc(doc(db,'salidas',id));
 };
 window.doVaciarSalidas=async()=>{
   if(!ST.adminUnlocked) return;
