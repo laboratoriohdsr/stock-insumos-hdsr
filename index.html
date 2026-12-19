@@ -570,6 +570,12 @@ html,body,.app,.content{background:#eaf1f4}
 @media(max-width:550px){.topbar-title{display:none!important}.topbar{padding:0 9px}.topbar-left img{height:24px!important}.topbar-right{gap:7px}.editQty{gap:5px}.sheet16 .field label{font-size:11px}.sheet16.modal,#panel16{padding:15px}.sheet16 .modal-actions{bottom:-15px}.forecast{padding:7px}.spark{font-size:11px;gap:4px}.lotCard{flex-wrap:wrap}.line16 h2{font-size:18px}}
 @media(max-width:370px){.topbar-right{gap:4px}.topbar-left img{height:18px!important}.topbar-left{gap:4px}.topbar{padding:0 6px}}
 .topbar .user-btn.tool16>.ti{display:inline-block;font-size:19px}.topbar .lock-btn.unlocked{background:#15475b;color:#b6ffe9;border-color:#8dd6c4}
+#bell16.redBell #count16{background:#c32239;color:white;border:1px solid #ffc2ca}
+#bell16.redBell{border-color:#ffa4aa}
+#expiryView .alertRow{cursor:default;display:block;margin:9px 0}
+.expiryAction{display:flex;gap:8px;align-items:center;justify-content:space-between;flex-wrap:wrap;border-top:1px solid #d9e6e9;margin-top:9px;padding-top:9px;font-size:12px;color:#486672}
+.expiryAction strong{color:#116857}
+.expiryAction button{min-height:34px}
 </style>
 </head>
 <body>
@@ -835,7 +841,7 @@ function expiryRows(i){
  }
  if(!rows.length&&available(i))rows.push({place:'Reserva',lote:i.lote,vencimiento:i.vencimiento,qty:available(i)});
  for(const [key,place] of [['usoItems','Laboratorio'],['pailaUsoItems','Microbiología']]){
-   for(const u of i[key]||[])rows.push({useKey:key,useId:u.id,qty:1,place:place+' · En uso',lote:u.lote,vencimiento:u.vencimiento||(!i.lotes?.length&&(!u.lote||u.lote===i.lote)?i.vencimiento:null)});
+   for(const u of i[key]||[])rows.push({useKey:key,useId:u.id,qty:1,place:place+' · En uso',lote:u.lote||(!u.vencimiento&&!i.lotes?.length?i.lote:''),vencimiento:u.vencimiento||(!i.lotes?.length&&(!u.lote||u.lote===i.lote)?i.vencimiento:null)});
  }
  return rows.map(l=>({...l,item:i,days:diasParaVencer(l.vencimiento)})).sort((a,b)=>(a.days??Infinity)-(b.days??Infinity));
 }
@@ -860,7 +866,7 @@ const guide=[
  ['Marqué Usar por error, ¿qué hago?','Si el producto sigue cerrado, anota el lote, retira el registro erróneo en En uso y pide al responsable conciliar la reserva y el lote con el conteo físico. Si ya se abrió, no lo registres como cerrado. No borres movimientos para corregir cantidades.'],
  ['¿Puedo recuperar algo eliminado?','Con acceso, abre la tuerca y entra en Papelera. Busca el movimiento y pulsa Restaurar antes de la limpieza de 5 días. Solo recupera el historial. Un insumo eliminado o una salida borrada no se recuperan allí. Avisa al responsable para revisar la copia de seguridad.'],
  ['¿Cómo configuro el mínimo cero?','Desbloquea Acceso, abre la ficha y escribe 0 en Mínimo. Mientras quede una unidad en uso se indicará que no hay reserva. Cuando no quede ninguna en uso ni en reserva aparecerá como agotado.'],
- ['¿Cómo reviso vencimientos?','Pulsa la campana. Selecciona un plazo y abre el insumo para ver lotes, fechas y ubicaciones. El contador incluye vencidos y próximos 30 días. Verifica las fechas faltantes en el envase.'],
+ ['¿Cómo reviso vencimientos?','La campana avisa desde 30 días antes. Pulsa Agregar al pedido. A 7 días vuelve en rojo si no has confirmado. Después de confirmar vuelve al día siguiente si falta un lote nuevo y el anterior sigue activo. Si marcas que no llegó, vuelve de inmediato. En seguimiento muestra los avisos pausados. Desde el día del vencimiento el aviso permanece hasta retirar el lote.'],
  ['¿Cómo preparo y recibo pedidos?','Añade insumos con el carrito. En Pedidos revisa la sugerencia y escribe la cantidad deseada. Quita lo que no necesites antes de confirmar. Al auditar indica cuánto llegó. Si ya ingresó al inventario, evita sumarlo otra vez.'],
  ['¿Cómo exporto el mes?','En Movimientos elige Por mes, selecciona el mes y pulsa Exportar CSV. El archivo contiene todos los movimientos del período, incluso si hay filtros o más páginas. Ábrelo en Excel usando UTF-8 y punto y coma.'],
 ];
@@ -876,20 +882,117 @@ window.filterGuide=q=>{
  rows.forEach(r=>r.hidden=!norm(r.textContent).includes(norm(q)));
  $('noGuide').hidden=rows.some(r=>!r.hidden);
 };
+// Una reposición sigue al número de lote y fecha, aunque cambie de ubicación.
+function expiryKey(l){return JSON.stringify([String(l.lote||'').trim().toUpperCase(),l.vencimiento||''])}
+function expiryKeys(i){return [...new Set(expiryRows(i).filter(l=>l.days!=null&&l.days<=90).map(expiryKey))]}
+function cartPatch(i,on){
+ return {_pedidoPendiente:on,avisosCarrito:on?expiryKeys(i):[]};
+}
+function latestReorders(){
+ const map=new Map();
+ for(const p of pedidos){
+   for(const line of p.items||[]){
+     for(const k of line.avisosVencimiento||[]){
+       const key=JSON.stringify([line.itemId,k]);
+       if(!map.has(key))map.set(key,{p,lines:[]});
+       if(map.get(key).p===p)map.get(key).lines.push(line);
+     }
+   }
+ }
+ return map;
+}
+function expiryStatus(l,orders){
+ const i=l.item,d=l.days,k=expiryKey(l);
+ const order=orders.get(JSON.stringify([i.id,k]));
+ const cart=i._pedidoPendiente&&(!i.avisosCarrito||i.avisosCarrito.includes(k));
+ const failed=order?.lines.every(x=>x.auditado&&x.llegó===false);
+ const status=(label,hidden=false)=>({label,hidden,ordered:!!order&&!failed});
+ if(d==null)return status('Verifica la fecha en el envase');
+ if(d<=0)return status(d===0?'Vence hoy · Verifica el lote':'Vencido · Pendiente de retiro');
+ if(cart)return d<=7?status('Confirma el pedido · Quedan 7 días o menos'):status('En el carrito',true);
+ if(!order)return status('Pendiente de reposición');
+ const {p,lines}=order;
+ if(failed)return status('Pedido marcado como no recibido');
+ const received=i.reposiciones?.find(r=>r.clave===k);
+ const confirmed=p.createdAt?.toMillis?.()??(p.createdAt?.seconds*1000||p.confirmadoMs);
+ const arrival=received?.ms;
+ if(received&&arrival>=(p.confirmadoMs||confirmed)){
+   return status('Nuevo lote registrado · Sigue activo el anterior',true);
+ }
+ if(confirmed&&new Date(confirmed).toDateString()===new Date().toDateString())return status('Pedido confirmado hoy',true);
+ return status(lines.some(x=>x.llegó)?'Verifica el ingreso de un lote nuevo':'Pedido confirmado · Falta recibir un lote nuevo');
+}
+function bubbleData(){
+ const orders=latestReorders();
+ return items.flatMap(expiryRows).map(l=>({...l,...expiryStatus(l,orders)})).sort((a,b)=>(a.days??Infinity)-(b.days??Infinity));
+}
 function updateBell(){
- const n=items.flatMap(expiryRows).filter(l=>l.days!=null&&l.days<=30).length;
- $('count16').textContent=n||'';
- $('bell16').title=n?n+' vencimientos hasta 30 días':'Vencimientos';
+ const all=bubbleData();
+ const visible=all.filter(l=>!l.hidden&&l.days!=null&&l.days<=30);
+ const urgent=visible.some(l=>l.days<=7);
+ $('count16').textContent=visible.length||'';
+ $('bell16').classList.toggle('redBell',urgent);
+ $('bell16').title=visible.length?(urgent?'Urgente · ':'')+visible.length+' avisos de vencimiento':'Vencimientos';
  $('bell16').setAttribute('aria-label',$('bell16').title);
+ const panel=$('panel16'),view=$('expiryView');
+ if(panel.open&&view){
+   const top=panel.scrollTop;
+   paintExpiry(all,Number(view.dataset.span));
+   panel.scrollTop=top;
+ }
+}
+function paintExpiry(all,span){
+ const rows=all.filter(l=>span===0?l.hidden:span===-1?l.days==null:!l.hidden&&l.days!=null&&l.days<=span);
+ const view=$('expiryView');
+ view.dataset.span=span;
+ view.innerHTML=`<p>El carrito silencia el aviso hasta que falten 7 días. Los lotes vencidos siguen visibles mientras tengan existencias o estén en uso.</p>
+ <div class="months">${[7,30,90,-1,0].map(n=>`<button class="chip ${span===n?'active':''}" onclick="alertCenter(${n})">${n===0?'En seguimiento · '+all.filter(l=>l.hidden).length:n===-1?'Sin fecha':n+' días'}</button>`).join('')}</div>
+ <div class="line16"><strong>${rows.length} ${rows.length===1?'registro':'registros'}</strong><button class="btn btn-outline" onclick="this.closest('dialog').close();setTabDirect('pedidos')">Ver pedidos →</button></div>
+ ${rows.map((l,index)=>`<section class="alertRow">${lotCard(l,true)}<div class="expiryAction"><span>${txt(l.label)}</span>
+ ${l.item._pedidoPendiente?'<strong>✓ En carrito</strong>':l.ordered?'':`<button class="btn btn-accent" data-order="${index}"><i class="ti ti-shopping-cart"></i> Agregar al pedido</button>`}</div></section>`).join('')||'<p>Sin avisos en esta selección.</p>'}`;
+ for(const b of view.querySelectorAll('[data-order]')){
+   b.onclick=async()=>{
+     const item=rows[Number(b.dataset.order)].item;
+     if(item._pedidoPendiente||b.disabled)return;
+     b.disabled=true;
+     try{
+       await changeItem(doc(db,'items',item.id),cartPatch(item,true));
+     }catch{
+       b.disabled=false;alert('No se pudo agregar el insumo. Revisa la conexión e inténtalo de nuevo.');
+     }
+   };
+ }
 }
 window.alertCenter=(span=30)=>{
- const all=items.flatMap(expiryRows).sort((a,b)=>(a.days??Infinity)-(b.days??Infinity));
- const match=l=>span===-1?l.days==null:l.days!=null&&l.days<=span;
- const rows=all.filter(match);
- showPanel('Vencimientos',`<p>Ordenados por fecha · Incluye los ya vencidos</p><div class="months">${[7,30,90,-1].map(n=>`<button class="chip ${span===n?'active':''}" onclick="alertCenter(${n})">${n===-1?'Sin fecha':n+' días'}</button>`).join('')}</div>
- <div class="sec-title">${rows.length} ${rows.length===1?'registro':'registros'} · ${rows.filter(l=>l.days<0).length} con fecha vencida</div>
- ${rows.map(l=>`<button class="alertRow" onclick="this.closest('dialog').close();openItemDetail('${l.item.id}')">${lotCard(l,true)}</button>`).join('')||'<p>Sin registros en esta selección.</p>'}`);
+ showPanel('Vencimientos','<div id="expiryView"></div>');
+ paintExpiry(bubbleData(),span);
 };
+
+function replacementPatch(i,lot,date){
+ const keys=expiryKeys(i);
+ const records=(i.reposiciones||[]).filter(r=>keys.includes(r.clave));
+ const patch={reposiciones:records};
+ // Preservar fechas heredadas antes de que el nuevo ingreso cambie la fecha general.
+ if(!i.lotes?.length&&i.vencimiento){
+   for(const field of ['usoItems','pailaUsoItems']){
+     if(i[field]?.length)patch[field]=i[field].map(u=>u.vencimiento||u.lote&&u.lote!==i.lote?u:{...u,vencimiento:i.vencimiento,lote:u.lote||i.lote||''});
+   }
+ }
+ const incoming=String(lot||'').trim().toUpperCase();
+ for(const k of keys){
+   const [old,expiry]=JSON.parse(k);
+   if(!incoming||old===incoming||date<=expiry)continue;
+   const idx=records.findIndex(r=>r.clave===k);
+   const record={clave:k,ms:Date.now()};
+   if(idx<0)records.push(record);else records[idx]=record;
+ }
+ return patch;
+}
+function lotsBeforeArrival(i){
+ if(i.lotes?.length||!i.vencimiento)return i.lotes||[];
+ // Conservar el lote anterior en fichas antiguas que solo tenían una fecha general.
+ return Object.keys(locations).filter(key=>i[key]>0).map(key=>({id:genId(),ubicacion:key,lote:i.lote||'',vencimiento:i.vencimiento,qty:i[key]}));
+}
 setInterval(()=>{if(!document.hidden)updateBell()},60000);
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)updateBell()});
 function csvField(value){
@@ -1152,7 +1255,7 @@ onSnapshot(query(collection(db,'logs'),orderBy('createdAt','desc'),limit(3000)),
   logs=snap.docs.map(d=>({id:d.id,...d.data()})); if(ST.tab==='log'&&ST.logRangeMode==='todo') render();
 },()=>{});
 onSnapshot(query(collection(db,'pedidos'),orderBy('createdAt','desc')), snap=>{
-  pedidos=snap.docs.map(d=>({id:d.id,...d.data()})); if(ST.tab==='pedidos'||ST.tab==='log') render();
+  pedidos=snap.docs.map(d=>({id:d.id,...d.data()})); updateBell(); if(ST.tab==='pedidos'||ST.tab==='log') render();
 },()=>{});
 onSnapshot(query(collection(db,'papelera'),orderBy('deletedAt','desc'),limit(300)), snap=>{
   papelera=snap.docs.map(d=>({id:d.id,...d.data()}));
@@ -1900,7 +2003,8 @@ window.filtrarPedidoBusq = (q) => {
 };
 
 window.agregarALista=async(id)=>{
-  await changeItem(doc(db,'items',id),{_pedidoPendiente:true});
+  const item=items.find(i=>i.id===id);if(!item)return;
+  await changeItem(doc(db,'items',id),cartPatch(item,true));
   const inp=$('pedidoSearch'); if(inp){inp.value='';} $('pedidoBusqResults').innerHTML='';
 };
 
@@ -2773,10 +2877,10 @@ window.doRetirarTodosYUsarPaila=(itemId)=>{
 // ── PEDIDOS OPS ───────────────────────────────────────────────────────────────
 window.quickPedir=async(id)=>{
   const item=items.find(i=>i.id===id); if(!item) return;
-  if(item._pedidoPendiente){ if(!confirm(`"${item.name}" ya está en la lista de pedido. ¿Deseas quitarlo?`)) return; await changeItem(doc(db,'items',id),{_pedidoPendiente:false}); return; }
-  if(confirm(`¿Agregar "${item.name}" a la lista de pedido?`)) await changeItem(doc(db,'items',id),{_pedidoPendiente:true});
+  if(item._pedidoPendiente){ if(!confirm(`"${item.name}" ya está en la lista de pedido. ¿Deseas quitarlo?`)) return; await changeItem(doc(db,'items',id),{_pedidoPendiente:false,avisosCarrito:[]}); return; }
+  if(confirm(`¿Agregar "${item.name}" a la lista de pedido?`)) await changeItem(doc(db,'items',id),cartPatch(item,true));
 };
-window.quitarDeLista=async(id)=>{ if(window._pedidoQtys) delete window._pedidoQtys[id]; await changeItem(doc(db,'items',id),{_pedidoPendiente:false}); };
+window.quitarDeLista=async(id)=>{ if(window._pedidoQtys) delete window._pedidoQtys[id]; await changeItem(doc(db,'items',id),{_pedidoPendiente:false,avisosCarrito:[]}); };
 window.confirmarPedidoInline=()=>{
   const lista=items.filter(i=>i._pedidoPendiente);
   if(!lista.length) return;
@@ -2795,15 +2899,15 @@ window.doHacerPedido=async()=>{
     itemId:item.id,name:item.name,
     qty:Number(document.getElementById(`pqty_${item.id}`)?.value??window._pedidoQtys?.[item.id]),
     unit:item.unit,
-    auditado:false,llegó:null,auditadoEn:null
+    avisosVencimiento:expiryKeys(item),auditado:false,llegó:null,auditadoEn:null
   }));
   if(!lista.length||!ST.adminUnlocked)return;
   if(pedidoItems.some(i=>!Number.isSafeInteger(i.qty)||i.qty<=0))return alert('Revisa las cantidades antes de confirmar.');
   const refs=lista.map(i=>doc(db,'items',i.id));
   await saveBatch(async tx=>{
-    tx.set(doc(collection(db,'pedidos')),{fecha:tsDate(),items:pedidoItems,createdAt:serverTimestamp(),estado:'pendiente'});
+    tx.set(doc(collection(db,'pedidos')),{fecha:tsDate(),items:pedidoItems,confirmadoMs:Date.now(),createdAt:serverTimestamp(),estado:'pendiente'});
     logTx(tx,'pedido','Pedido realizado',pedidoItems.length+' ítems · '+tsDate());
-    refs.forEach(r=>tx.update(r,{_pedidoPendiente:false}));
+    refs.forEach(r=>tx.update(r,{_pedidoPendiente:false,avisosCarrito:[]}));
   });
   window._pedidoQtys={};
   closeM();
@@ -2842,7 +2946,10 @@ window.agregarStockPedido=async(pedidoId,idx,destino,qtyReal)=>{
       ensure(itm&&['lab','almacen'].includes(destino));
       const target=doc(db,'items',line.itemId);
       const change={[destino]:(itm[destino]||0)+qty};
-      if(itm.manejaVencimiento)change.lotes=addLoteQty(itm.lotes,destino,lot,expiry,qty);
+      if(itm.manejaVencimiento){
+        change.lotes=addLoteQty(lotsBeforeArrival(itm),destino,lot,expiry,qty);
+        Object.assign(change,replacementPatch(itm,lot,expiry));
+      }
       tx.update(target,change);
       logTx(tx,'ingreso','Ingreso desde pedido: '+line.name,qty+' '+line.unit+' → '+(destino==='almacen'?'almacén':'laboratorio'));
     }
@@ -2915,7 +3022,8 @@ window.doIngreso=async(id,from,prevA,prevL,unit,name,prevP=0)=>{
         vFecha=$('m-venc-fecha')?.value||''; vLote=$('m-venc-lote')?.value.trim()||'';
         if(!vFecha||!vLote){alert('Este insumo requiere fecha de vencimiento y lote para registrar el ingreso');return;}
       }
-      vencUpd={vencimiento:vFecha,lote:vLote};
+      vencUpd={vencimiento:vFecha,lote:vLote,...replacementPatch(itemRef,vLote,vFecha)};
+      lotesFinal=lotsBeforeArrival(itemRef);
       const destUbic=from==='lab'?'lab':from==='paila'?'paila':'almacen';
       lotesFinal=addLoteQty(lotesFinal,destUbic,vLote,vFecha,qty);
     } else if(origen==='almacen'||origen==='lab'){
